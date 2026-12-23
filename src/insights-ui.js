@@ -80,7 +80,7 @@ export class InsightsView {
     this.tabs.querySelectorAll("button").forEach((b) => { b.classList.toggle("active", b.dataset.t === this.tab); b.setAttribute("aria-selected", b.dataset.t === this.tab); });
     const waiting = I.queue.length;
     this.status.textContent = I.state === "error" ? `The entity model could not load (${I.error}). Dates, money, rules and formulas still work.`
-      : I.state === "loading" ? "Loading the entity model…"
+      : I.state === "loading" || I.state === "idle" ? "Loading the entity model…"
       : I.draining ? `Finding names… ${waiting ? n(waiting, "page") + " waiting" : ""}` : "";
     if (!I.pages.size) {
       this.chips.replaceChildren(); this.list.replaceChildren(h("div", { class: "empty card" }, "Nothing here yet. Drop some documents on the Search tab."));

@@ -97,7 +97,7 @@ async function load(set, only, limit) {
 export async function hard({ set = "tune", only, limit, repeat = 1, keep = false, pool: from, ...plan } = {}) {
   const Pool = from ? (await import(new URL(from, location.href).href)).PagePool : PagePool;
   const xs = await load(set, only, limit), pool = new Pool(plan), size = await pool.start();
-  await Promise.all(pool.workers.map((w) => w.ready));
+  await (pool.all || Promise.all(pool.workers.map((w) => w.ready)));      // older pools have no .all
   const one = (x, tag, sink) => pool.add({ docId: x.pdf + tag, file: new File([blobs.get(x.pdf)], "p.pdf", { type: "application/pdf" }), force: "ocr", markdown: true, onPage: (_, r) => sink?.(x, r) })
     .then((r) => r.failed.map((f) => x.pdf + ": " + f.error), (e) => [x.pdf + ": " + String(e.message || e).slice(0, 200)]);
   // every worker compiles its kernels before the clock starts

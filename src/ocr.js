@@ -232,7 +232,8 @@ export function orientInput(gray, w, h, side = ORIENT_SIDE) {
 // The pipeline: orient -> deskew -> det -> rec -> split -> order -> markdown
 // ---------------------------------------------------------------------------
 export class OcrEngine {
-  /** sessions: {det, rec, order?, orient?, script?, recCjk?}; meta: meta.json */
+  /** sessions: {det, rec, order?, orient?, script?, recCjk?}; meta: meta.json.
+   *  Set loadCjk to open recCjk the first time a page has Chinese lines. */
   constructor(ort, sessions, meta) {
     this.ort = ort;
     this.s = sessions;
@@ -297,8 +298,9 @@ export class OcrEngine {
     lap("crop");
     // script routing: which crops are hanzi -> rec_cjk
     let groups;
-    if (this.s.script && this.s.recCjk && this.vocabCjk) {
+    if (this.s.script && (this.s.recCjk || this.loadCjk) && this.vocabCjk) {
       const hanzi = await this.hanziLines(crops);
+      if (hanzi.some(Boolean)) this.s.recCjk ||= await this.loadCjk();
       groups = [
         { sess: this.s.rec, vocab: this.vocab, sel: hanzi.map((v, i) => (v ? -1 : i)).filter((i) => i >= 0), asChars: false },
         { sess: this.s.recCjk, vocab: this.vocabCjk, sel: hanzi.map((v, i) => (v ? i : -1)).filter((i) => i >= 0), asChars: true },

@@ -7,7 +7,33 @@
 // A page that crashes, hangs or errors is retried once on a CPU worker; after
 // that it is reported as failed and the rest of the job carries on.
 
+// Startup is staged: every file is downloaded once and handed to the workers, one
+// worker starts alone so the first page isn't competing with seven others to
+// compile the same shaders, and the rest follow.
+
 const PAGE_TIMEOUT = 90_000;
+
+// name -> [path, MB] (sizes only drive the progress figure)
+const CORE = {
+  wasm: ["vendor/ort/ort-wasm-simd-threaded.asyncify.wasm", 26.8], meta: ["models/meta.json", 0.1], det: ["models/det.onnx", 0.4],
+  rec: ["models/rec.onnx", 5], order: ["models/order.onnx", 3], orient: ["models/orient.onnx", 0.4], script: ["models/script.onnx", 0.2],
+};
+const LATER = { recCjk: "models/rec_cjk.onnx" };
+
+async function download(url, onBytes, tries = 2) {
+  let got = 0;
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`could not load ${url} (${r.status})`);
+    const parts = [], rd = r.body.getReader();
+    for (let x; !(x = await rd.read()).done;) { parts.push(x.value); got += x.value.length; onBytes?.(x.value.length); }
+    return new Blob(parts, { type: url.endsWith(".wasm") ? "application/wasm" : "" });
+  } catch (e) {
+    if (tries <= 1) throw e;
+    onBytes?.(-got);
+    return download(url, onBytes, tries - 1);
+  }
+}
 
 /** With WebGPU every worker uses it: on bench/hard.js a CPU worker needs 4-5x as
  *  long per page and takes the cores the GPU workers use to render, crop and
@@ -23,15 +49,20 @@ export function defaultPlan() {
 }
 
 class PageWorker {
-  constructor(base, webgpu) {
-    this.base = base; this.webgpu = webgpu;
-    this.docId = null; this.busy = false;
+  constructor(pool, webgpu) {
+    this.pool = pool; this.webgpu = webgpu;
+    this.docId = null; this.busy = false; this.failures = 0;
     this.spawn();
   }
   spawn() {
     this.w = new Worker(new URL("./page.worker.js", import.meta.url), { type: "module" });
     this.pending = new Map(); this.seq = 0;
     this.w.onmessage = ({ data }) => {
+      if (data.need) {
+        const { w } = this, name = data.need;
+        this.pool.later(name).then((blob) => w.postMessage({ cmd: "asset", name, blob }), (e) => w.postMessage({ cmd: "asset", name, error: String(e.message || e) }));
+        return;
+      }
       const p = this.pending.get(data.id);
       if (!p) return;
       this.pending.delete(data.id);
@@ -39,8 +70,10 @@ class PageWorker {
     };
     this.w.onerror = (e) => { e.preventDefault?.(); this.fail(new Error("page worker crashed: " + (e.message || "load error"))); };
     this.docId = null;
-    this.ready = this.call("init", { base: this.base, webgpu: this.webgpu });
-    this.ready.catch(() => {});
+    this.up = false;          // takes no pages until it has loaded
+    this.ready = this.pool.core().then((assets) => this.call("init", { base: this.pool.base, webgpu: this.webgpu, assets }));
+    // after a second failure let pages through, so they get reported as failed
+    this.ready.then(() => { this.up = true; }, () => { this.up = ++this.failures > 1; }).then(() => this.pool.pump());
   }
   fail(err) {
     this.dead = true;
@@ -72,16 +105,32 @@ export class PagePool {
     this.gpu = gpu ?? plan.gpu; this.total = total ?? plan.total;
     this.workers = [];
     this.jobs = new Map();     // docId -> job
+    this.files = {};           // downloads, by name
   }
 
-  /** Spin up workers; resolves when the first one can take pages. */
+  /** The files every worker needs, as Blobs. onProgress(0..1) while they arrive. */
+  core() {
+    return (this.files.core ||= (async () => {
+      const all = Object.values(CORE).reduce((s, [, mb]) => s + mb * 1e6, 0); let got = 0;
+      const add = (n) => { got += n; this.onProgress?.(Math.min(1, got / all)); };
+      return Object.fromEntries(await Promise.all(Object.entries(CORE).map(async ([k, [path]]) => [k, await download(this.base + path, add)])));
+    })().catch((e) => { this.files.core = null; throw e; }));
+  }
+  /** A model only some documents need. */
+  later(name) {
+    return (this.files[name] ||= download(this.base + LATER[name]).catch((e) => { this.files[name] = null; throw e; }));
+  }
+
+  /** Start one worker, then the others. Resolves when the first can take pages;
+   *  `this.all` resolves once every worker has loaded or given up. */
   async start() {
-    for (let i = 0; i < this.total; i++) {
-      const w = new PageWorker(this.base, i < this.gpu);
+    const spawn = (i) => {
+      const w = new PageWorker(this, i < this.gpu);
       this.workers.push(w);
-      w.ready.catch(() => w.revive()).finally(() => this.pump());
-    }
-    await Promise.any(this.workers.map((w) => w.ready)).catch(() => Promise.any(this.workers.map((w) => w.ready)));
+      return w.ready.catch(() => { w.revive(); return w.ready; });
+    };
+    await spawn(0);
+    this.all = Promise.allSettled(Array.from({ length: this.total - 1 }, (_, i) => spawn(i + 1)));
     return { gpu: this.workers.filter((w) => w.webgpu).length, total: this.workers.length };
   }
 
@@ -120,7 +169,7 @@ export class PagePool {
 
   pump() {
     for (const w of this.workers) {
-      if (w.busy) continue;
+      if (w.busy || !w.up) continue;
       const j = this.pick(w);
       if (!j) continue;
       w.busy = true;

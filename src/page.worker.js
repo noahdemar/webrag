@@ -2,7 +2,8 @@
 // render + OCR, order lines, classify blocks. Nothing touches the main thread,
 // so throughput scales with the number of workers (see pool.js).
 //
-//   {cmd:'init', base, webgpu, threads}      -> {eps}
+//   {cmd:'init', base, webgpu, threads, assets} -> {eps}   (assets: Blobs, see pool.js)
+//   posts {need: name} for a model it wants later; the pool answers {cmd:'asset', name, blob}
 //   {cmd:'open', docId, file}                -> {pages, kind}
 //   {cmd:'page', docId, file, page, force, markdown} -> {lines, blocks:[{label,n}], mode, w, h, timings, insights, markdown?}
 //   {cmd:'close', docId}
@@ -20,30 +21,31 @@ let engine = null, eps = ["wasm"];
 const docs = new Map();       // docId -> Promise<pdf>, most recent last
 let canvas = null, ctx = null;
 
-async function init({ base, webgpu = false, threads = 1 }) {
-  ort.env.wasm.wasmPaths = base + "vendor/ort/";
+async function init({ base, webgpu = false, threads = 1, assets }) {
+  ort.env.wasm.wasmPaths = { mjs: base + "vendor/ort/ort-wasm-simd-threaded.asyncify.mjs", wasm: URL.createObjectURL(assets.wasm) };
   // The pool provides the parallelism. One thread per worker beats threading
   // inside a session, and needs no cross-origin isolation.
   ort.env.wasm.numThreads = self.crossOriginIsolated ? threads : 1;
   ort.env.logLevel = "error";
   eps = webgpu && navigator.gpu ? ["webgpu", "wasm"] : ["wasm"];
-  const meta = await (await fetch(base + "models/meta.json")).json();
-  const load = async (order) => {
-    // Strictly one at a time: with the WebGPU EP, session creation suspends
-    // inside an asyncify'd wasm call, and re-entering the module while it is
-    // suspended corrupts its heap ("memory access out of bounds" in _malloc).
-    const s = {};
-    for (const [key, file] of [["det", "det"], ["rec", "rec"], ["order", "order"], ["orient", "orient"], ["script", "script"], ["recCjk", "rec_cjk"]]) {
-      // the reading-order net is tiny and its shape changes every page: CPU wins
-      const executionProviders = key === "order" ? ["wasm"] : order;
-      s[key] = await ort.InferenceSession.create(`${base}models/${file}.onnx`, { executionProviders, graphOptimizationLevel: "all" });
-    }
-    return s;
-  };
-  engine = new OcrEngine(ort, await load(eps), meta);
+  const meta = JSON.parse(await assets.meta.text());
+  // Strictly one at a time: with the WebGPU EP, session creation suspends
+  // inside an asyncify'd wasm call, and re-entering the module while it is
+  // suspended corrupts its heap ("memory access out of bounds" in _malloc).
+  // The reading-order net is tiny and its shape changes every page: CPU wins.
+  const open = async (key, blob) => ort.InferenceSession.create(new Uint8Array(await blob.arrayBuffer()),
+    { executionProviders: key === "order" ? ["wasm"] : eps, graphOptimizationLevel: "all" });
+  const s = {};
+  for (const key of ["det", "rec", "order", "orient", "script"]) s[key] = await open(key, assets[key]);
+  engine = new OcrEngine(ort, s, meta);
+  // a third of the download, and most people never need it
+  engine.loadCjk = async () => open("recCjk", await need("recCjk"));
   engine.gpu = eps[0] === "webgpu";
   return { eps };
 }
+
+const waiting = new Map();
+const need = (name) => new Promise((res, rej) => { waiting.set(name, { res, rej }); self.postMessage({ need: name }); });
 
 const isPdf = (f) => f.type === "application/pdf" || /\.pdf$/i.test(f.name || "");
 
@@ -134,6 +136,7 @@ const COMMANDS = {
 };
 
 self.onmessage = async ({ data: d }) => {
+  if (d.cmd === "asset") { const w = waiting.get(d.name); waiting.delete(d.name); return d.blob ? w?.res(d.blob) : w?.rej(new Error(d.error)); }
   try {
     self.postMessage({ id: d.id, ok: true, ...(await COMMANDS[d.cmd](d)) });
   } catch (e) {

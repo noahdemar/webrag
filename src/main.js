@@ -970,6 +970,11 @@ async function boot() {
   store.addEventListener("docs", () => { updateStats(); if (els.q.value.trim() && mode !== "semantic") scheduleSearch(); scheduleMapRender(); });
   store.addEventListener("files", () => { pageIndexStale = true; updateStats(); if (!$("#view-library").classList.contains("hidden")) renderLibrary(); scheduleMapRender(); });
 
+  // OCR loads while the library opens. Say how far along it is only if it takes a while.
+  const t0 = performance.now();
+  pool.onProgress = (p) => { if (starting && !els.q.value.trim() && performance.now() - t0 > 700) setStatus(p < 1 ? `setting up OCR (first visit only)… ${Math.floor(p * 100)}%` : "starting OCR…"); };
+  let starting = pool.start();
+  starting.catch(() => {});
   setStatus("loading library…");
   await store.init();
   window.__store = store; // debug: inspect docs/pages in devtools
@@ -978,20 +983,22 @@ async function boot() {
   updateStats();
   if (semanticAllowed) semantic.init();
 
-  setStatus("initializing search backend…");
   gpu = await GpuSearch.create();
 
-  setStatus("warming OCR engine…");
-  insights.start(BASE).catch((e) => console.error("entity model failed to load", e));
   insights.restore();
   try {
-    const r = await pool.start();
+    const r = await starting;
+    starting = null;
     setStatus(`ready — ${r.total} readers${r.gpu ? `, ${r.gpu} on the GPU` : ""}`);
     setTimeout(() => { if (!els.q.value.trim()) setStatus(""); }, 4000);
     resumeUnfinished();
   } catch (e) {
+    starting = null;
     setStatus("OCR engine failed to load: " + String(e).slice(0, 100));
   }
+  // the entity model waits for OCR, so it can't slow down the first page
+  await pool.all;
+  insights.start(BASE).catch((e) => console.error("entity model failed to load", e));
 }
 
 boot();
