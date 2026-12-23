@@ -5,16 +5,18 @@
 // real length (capped at CAP for the kernel; `fullLen` keeps the truth).
 import { CAP } from "./gpu-search.js";
 
-const DB_NAME = "localscrape", DB_VER = 1;
+const DB_NAME = "localscrape", DB_VER = 2;
 
 export function openDb() {
   return new Promise((res, rej) => {
     const r = indexedDB.open(DB_NAME, DB_VER);
-    r.onupgradeneeded = () => {
+    r.onupgradeneeded = (e) => {
       const db = r.result;
-      db.createObjectStore("files", { keyPath: "id" });
-      const pages = db.createObjectStore("pages", { keyPath: ["fileId", "page"] });
-      pages.createIndex("fileId", "fileId");
+      if (e.oldVersion < 1) {
+        db.createObjectStore("files", { keyPath: "id" });
+        db.createObjectStore("pages", { keyPath: ["fileId", "page"] }).createIndex("fileId", "fileId");
+      }
+      if (e.oldVersion < 2) db.createObjectStore("insights", { keyPath: ["fileId", "page"] }).createIndex("fileId", "fileId");
     };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
@@ -50,6 +52,7 @@ export class Store extends EventTarget {
     this.cellUsed = 0;
     this.files = new Map();    // id -> {id,name,size,pageCount,lines,mode,status,addedAt,note}
     this.pageLines = new Map(); // `${fileId}:${page}` -> [docIdx]
+    this.pageBlocks = new Map(); // `${fileId}:${page}` -> [{label, n}] layout blocks
     this.db = null;
     this.dirty = false;        // cells changed since last upload
   }
@@ -60,7 +63,7 @@ export class Store extends EventTarget {
     for (const f of files) this.files.set(f.id, f);
     const pages = await req(tx(this.db, "pages", "readonly").getAll());
     pages.sort((a, b) => a.fileId.localeCompare(b.fileId) || a.page - b.page);
-    for (const p of pages) this.addPage(p.fileId, p.page, p.lines, { persist: false });
+    for (const p of pages) this.addPage(p.fileId, p.page, p.lines, { persist: false, blocks: p.blocks });
   }
 
   async saveOriginal(id, file) {
@@ -110,12 +113,13 @@ export class Store extends EventTarget {
   }
 
   /** Append one extracted page's lines as docs. lines: [{box,text,conf}] */
-  addPage(fileId, page, lines, { persist = true } = {}) {
+  addPage(fileId, page, lines, { persist = true, blocks = null } = {}) {
     const f = this.files.get(fileId);
     const fileName = f ? f.name : "?";
     const key = `${fileId}:${page}`;
     let idxs = this.pageLines.get(key);
     if (!idxs) { idxs = []; this.pageLines.set(key, idxs); }
+    if (blocks) this.pageBlocks.set(key, blocks);
     for (const ln of lines) {
       if (!ln.text || !ln.text.trim()) continue;
       const { cps, len, full } = textToCells(ln.text);
@@ -142,10 +146,13 @@ export class Store extends EventTarget {
     }
     this.dirty = true;
     if (persist && this.db) {
-      tx(this.db, "pages", "readwrite").put({ fileId, page, lines });
+      tx(this.db, "pages", "readwrite").put({ fileId, page, lines, ...(blocks ? { blocks } : {}) });
     }
     this.emit("docs", { fileId, page, count: lines.length });
   }
+
+  saveInsights(rec) { if (this.db) tx(this.db, "insights", "readwrite").put(rec); }
+  loadInsights() { return this.db ? req(tx(this.db, "insights", "readonly").getAll()) : Promise.resolve([]); }
 
   /** Lines of a page in reading order (doc indices). */
   pageDocIdxs(fileId, page) { return this.pageLines.get(`${fileId}:${page}`) || []; }
@@ -183,12 +190,13 @@ export class Store extends EventTarget {
     this.cells = newCells;
     this.cellUsed = used;
     this.files.delete(id);
+    for (const k of [...this.pageBlocks.keys()]) if (k.startsWith(id + ":")) this.pageBlocks.delete(k);
     this.dirty = true;
     this.dropOriginals(id);
     if (this.db) {
-      const t = this.db.transaction(["files", "pages"], "readwrite");
+      const t = this.db.transaction(["files", "pages", "insights"], "readwrite");
       t.objectStore("files").delete(id);
-      t.objectStore("pages").index("fileId").openCursor(IDBKeyRange.only(id)).onsuccess = (e) => {
+      for (const name of ["pages", "insights"]) t.objectStore(name).index("fileId").openCursor(IDBKeyRange.only(id)).onsuccess = (e) => {
         const c = e.target.result;
         if (c) { c.delete(); c.continue(); }
       };
@@ -199,12 +207,12 @@ export class Store extends EventTarget {
   async clearAll() {
     this.docs = []; this.docLen = new Uint32Array(0);
     this.cells = new Uint32Array(0); this.cellUsed = 0;
-    this.files.clear(); this.pageLines.clear();
+    this.files.clear(); this.pageLines.clear(); this.pageBlocks.clear();
     this.dirty = true;
     this.dropOriginals();
     if (this.db) {
-      const t = this.db.transaction(["files", "pages"], "readwrite");
-      t.objectStore("files").clear(); t.objectStore("pages").clear();
+      const t = this.db.transaction(["files", "pages", "insights"], "readwrite");
+      t.objectStore("files").clear(); t.objectStore("pages").clear(); t.objectStore("insights").clear();
     }
     this.emit("files"); this.emit("docs");
   }
@@ -230,7 +238,7 @@ export class Store extends EventTarget {
       lines.push(JSON.stringify({ v: 1, kind: "file", name: f.name, size: f.size, pageCount: f.pageCount, mode: f.mode, status: f.status, addedAt: f.addedAt }));
       for (const p of pages) {
         if (p.fileId !== f.id) continue;
-        lines.push(JSON.stringify({ v: 1, kind: "page", file: f.name, page: p.page, lines: p.lines }));
+        lines.push(JSON.stringify({ v: 1, kind: "page", file: f.name, page: p.page, lines: p.lines, blocks: p.blocks }));
         if (onProgress) onProgress(lines.length);
       }
     }
@@ -259,7 +267,7 @@ export class Store extends EventTarget {
       const myPages = pageRows.filter((p) => p.file === name).sort((a, b) => a.page - b.page);
       let nLines = 0;
       for (const p of myPages) {
-        this.addPage(id, p.page, p.lines || []);
+        this.addPage(id, p.page, p.lines || [], { blocks: p.blocks || null });
         nLines += (p.lines || []).length;
       }
       this.updateFile(id, { lines: nLines, pageCount: f.pageCount || myPages.length });

@@ -9,3 +9,5 @@ vendor/ort/ort-wasm-simd-threaded.jsep.*
 vendor/ort/ort-wasm-simd-threaded.jspi.*
 vendor/ort/ort-wasm-simd-threaded.mjs
 vendor/ort/ort-wasm-simd-threaded.wasm
+# downloaded benchmark pages
+bench/_*

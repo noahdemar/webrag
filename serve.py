@@ -7,7 +7,7 @@ onnxruntime-web) and proper MIME types for .mjs/.wasm.  Usage:
     python3 serve.py [port]        # default 8000
 """
 import sys
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -33,4 +33,4 @@ class Handler(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
-    HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

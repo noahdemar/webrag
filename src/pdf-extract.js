@@ -1,4 +1,4 @@
-// Main-thread pdf.js helpers: text-layer extraction -> line boxes (auto mode
+// pdf.js helpers, usable on the main thread and inside workers: text-layer extraction -> line boxes (auto mode
 // fast path) and page rendering -> grayscale for the OCR worker.
 import * as pdfjs from "../vendor/pdfjs/pdf.min.mjs";
 import { median } from "./image.js";
@@ -30,16 +30,59 @@ function badChars(s) {
 
 const VENDOR = new URL("../vendor/pdfjs/", import.meta.url).href;
 
-/** Open a PDF from an ArrayBuffer. */
+// pdf.js reaches for `document` to make canvases, SVG filters and fonts. Inside
+// a worker none of that exists, so hand it OffscreenCanvas-based stand-ins.
+const IN_WORKER = typeof document === "undefined";
+class WorkerCanvasFactory {
+  create(w, h) {
+    const canvas = new OffscreenCanvas(Math.max(1, w), Math.max(1, h));
+    return { canvas, context: canvas.getContext("2d", { willReadFrequently: true }) };
+  }
+  reset(c, w, h) { c.canvas.width = Math.max(1, w); c.canvas.height = Math.max(1, h); }
+  destroy(c) { if (c.canvas) c.canvas.width = c.canvas.height = 0; c.canvas = c.context = null; }
+}
+class NoFilterFactory {
+  addFilter() { return "none"; }
+  addHCMFilter() { return "none"; }
+  addAlphaFilter() { return "none"; }
+  addLuminosityFilter() { return "none"; }
+  addKnockoutFilter() { return "none"; }
+  addHighlightHCMFilter() { return "none"; }
+  destroy() {}
+}
+let pdfThread = null;   // one nested pdf.js worker per page worker, shared by its PDFs
+const nestedThread = () => (pdfThread ||= new pdfjs.PDFWorker({
+  port: new Worker(pdfjs.GlobalWorkerOptions.workerSrc, { type: "module" }),
+}));
+const workerOpts = () => (IN_WORKER ? {
+  worker: nestedThread(),
+  CanvasFactory: WorkerCanvasFactory,
+  FilterFactory: NoFilterFactory,
+  useWorkerFetch: true,        // otherwise pdf.js probes document.baseURI
+  ownerDocument: { fonts: self.fonts, baseURI: self.location.href },
+} : {});
+
+/** Serve a File/Blob to pdf.js by byte range, so N workers sharing one large
+ *  PDF read only the pages they need instead of each holding a full copy. */
+export function blobSource(file) {
+  const range = new pdfjs.PDFDataRangeTransport(file.size, null);
+  range.requestDataRange = async (begin, end) => {
+    range.onDataRange(begin, new Uint8Array(await file.slice(begin, end).arrayBuffer()));
+  };
+  return { range, disableAutoFetch: true, disableStream: true, rangeChunkSize: 1 << 18 };
+}
+
+/** Open a PDF from an ArrayBuffer, or pass null and a blobSource() in opts. */
 export async function openPdf(data, opts = {}) {
   const task = pdfjs.getDocument({
-    data,
+    ...(data ? { data } : {}),
     isEvalSupported: false,
     wasmUrl: VENDOR + "wasm/",
     cMapUrl: VENDOR + "cmaps/",
     standardFontDataUrl: VENDOR + "standard_fonts/",
     iccUrl: VENDOR + "iccs/",
     cMapPacked: true,
+    ...workerOpts(),
     ...opts,
   });
   const doc = await task.promise;

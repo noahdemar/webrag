@@ -2,7 +2,7 @@
 // Input is a grayscale Uint8Array page; ONNX sessions come from onnxruntime-web.
 import {
   resizeGray, resizeBilinear, resizeArea, estimateSkew, rot90cw,
-  unrotateBox, deskew, median,
+  unrotateBox, deskew, median, halve,
 } from "./image.js";
 import {
   lineFeatures, decodeOrder, decodeBlocksOrder, orderXycut, orderTopDown,
@@ -132,6 +132,8 @@ export function decode(out, w2, h2, thresh = 0.5, minArea = 2) {
 // rec: crop + batch + CTC decode (rec_preproc.py)
 // ---------------------------------------------------------------------------
 
+const INK = Float32Array.from({ length: 256 }, (_, v) => 1 - v / 255);
+
 /** crop_line: expand box, crop w/ white fill, resize to LINE_HEIGHT. */
 export function cropLine(gray, W, H, box, height = LINE_HEIGHT) {
   const [x0, y0, x1, y1] = box;
@@ -141,19 +143,21 @@ export function cropLine(gray, W, H, box, height = LINE_HEIGHT) {
   const ix0 = Math.floor(X0), iy0 = Math.floor(Y0);
   const ix1 = Math.ceil(X1), iy1 = Math.ceil(Y1);
   const cw = Math.max(1, ix1 - ix0), ch = Math.max(1, iy1 - iy0);
-  const crop = new Uint8Array(cw * ch).fill(255);
-  const sx0 = Math.max(0, ix0), sy0 = Math.max(0, iy0);
-  const sx1 = Math.min(W, ix1), sy1 = Math.min(H, iy1);
-  for (let y = sy0; y < sy1; y++) {
-    const srow = y * W + sx0, drow = (y - iy0) * cw + (sx0 - ix0);
-    for (let x = sx0; x < sx1; x++) crop[drow + x - sx0] = gray[srow + x - sx0];
-  }
   const outW = Math.max(WIDTH_MULTIPLE, Math.min(4096, Math.round((cw * height) / ch)));
-  const resized = ch > height
-    ? resizeArea(crop, cw, ch, outW, height)
-    : resizeBilinear(crop, cw, ch, outW, height);
+  let resized;
+  if (ch > height && ix0 >= 0 && iy0 >= 0 && ix0 + cw <= W && iy0 + ch <= H) {
+    resized = resizeArea(gray, cw, ch, outW, height, iy0 * W + ix0, W);   // the usual case: no copy
+  } else {
+    const crop = new Uint8Array(cw * ch).fill(255);
+    const sx0 = Math.max(0, ix0), sy0 = Math.max(0, iy0);
+    const sx1 = Math.min(W, ix1), sy1 = Math.min(H, iy1);
+    if (sx1 > sx0) for (let y = sy0; y < sy1; y++) crop.set(gray.subarray(y * W + sx0, y * W + sx1), (y - iy0) * cw + (sx0 - ix0));
+    resized = ch > height
+      ? resizeArea(crop, cw, ch, outW, height)
+      : resizeBilinear(crop, cw, ch, outW, height);
+  }
   const ink = new Float32Array(outW * height);
-  for (let i = 0; i < ink.length; i++) ink[i] = 1 - resized[i] / 255;
+  for (let i = 0; i < ink.length; i++) ink[i] = INK[resized[i]];
   return { ink, w: outW, ix0 };
 }
 
@@ -185,6 +189,28 @@ export function widthBatches(widths, maxBatch = 64, maxRatio = 1.3, minW = 64, m
     else batches.push([i]);
   }
   return batches;
+}
+
+/** Batches for WebGPU. A run costs a fixed amount however small it is, plus a
+ *  little per pixel column, so padding short lines up to a longer neighbour is
+ *  often cheaper than another run. Exact minimum over all splits of the
+ *  width-sorted lines; costs measured with shapes() in bench/micro.js. maxArea
+ *  bounds GPU memory: 64000 is 10% faster but doubles it (12 GB vs 5.5 GB for 8
+ *  workers). */
+export function gpuBatches(widths, { run = 8, perCol = 0.00055, maxArea = 24000 } = {}) {
+  const order = [...widths.keys()].sort((a, b) => widths[a] - widths[b]), n = order.length;
+  const cost = new Float64Array(n + 1).fill(Infinity), from = new Int32Array(n + 1);
+  cost[0] = 0;
+  for (let j = 1; j <= n; j++) {
+    const w = widths[order[j - 1]];                      // widest line of a batch ending here
+    for (let i = j - 1; i >= 0 && (i === j - 1 || (j - i) * w <= maxArea); i--) {
+      const c = cost[i] + run + perCol * w * (j - i);
+      if (c < cost[j]) { cost[j] = c; from[j] = i; }
+    }
+  }
+  const out = [];
+  for (let j = n; j > 0; j = from[j]) out.unshift(order.slice(from[j], j));
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -261,10 +287,14 @@ export class OcrEngine {
   async recognize(gray, W, H, boxes, batch = 64) {
     const n = boxes.length / 5;
     const crops = [];
+    const P = (this.prof = { crop: 0, script: 0, infer: 0, decode: 0, batches: 0 });
+    let tp = performance.now();
+    const lap = (k) => { const x = performance.now(); P[k] += x - tp; tp = x; };
     for (let i = 0; i < n; i++) crops.push(cropLine(gray, W, H, boxes.subarray(5 * i, 5 * i + 4), this.height));
     const out = new Array(n).fill(null).map(() => ({ text: "", conf: 0, toks: [] }));
     if (!n) return out;
 
+    lap("crop");
     // script routing: which crops are hanzi -> rec_cjk
     let groups;
     if (this.s.script && this.s.recCjk && this.vocabCjk) {
@@ -277,8 +307,10 @@ export class OcrEngine {
       groups = [{ sess: this.s.rec, vocab: this.vocab, sel: [...Array(n).keys()], asChars: false }];
     }
 
+    lap("script");
     for (const { sess, vocab, sel, asChars } of groups) {
-      for (const part of widthBatches(sel.map((j) => crops[j].w), batch)) {
+      const ws = sel.map((j) => crops[j].w);
+      for (const part of this.gpu ? gpuBatches(ws) : widthBatches(ws, batch)) {
         const idx = part.map((i) => sel[i]);
         const { arr, widths, Wm } = padBatch(idx.map((j) => crops[j]));
         const feeds = {
@@ -286,6 +318,7 @@ export class OcrEngine {
           widths: new this.ort.Tensor("int64", widths, [idx.length]),
         };
         const outs = await sess.run(feeds);
+        lap("infer"); P.batches++;
         // outputs: (ids [B,T] int, pmax [B,T] f32, lengths [B] int) — identify by dtype/dims
         const ot = sess.outputNames.map((nm) => outs[nm]);
         const best = ot.find((t) => t.dims.length === 2 && t.type !== "float32");
@@ -318,6 +351,7 @@ export class OcrEngine {
             : "";
           out[j] = { text, conf, toks: conf >= MIN_CONF ? toks : [] };
         }
+        lap("decode");
       }
     }
     return out;
@@ -338,7 +372,8 @@ export class OcrEngine {
 
   async hanziLines(crops, batch = 64) {
     const out = new Array(crops.length).fill(false);
-    for (const part of widthBatches(crops.map((c) => c.w), batch)) {
+    const ws = crops.map((c) => c.w);
+    for (const part of this.gpu ? gpuBatches(ws, { run: 2.6, perCol: 0.00015 }) : widthBatches(ws, batch)) {
       const { arr, widths, Wm } = padBatch(part.map((i) => crops[i]));
       const res = await this.s.script.run({
         x: new this.ort.Tensor("float32", arr, [part.length, 1, this.height, Wm]),
@@ -458,11 +493,14 @@ export class OcrEngine {
   async ocrPage(gray, w, h, turn = true) {
     const t = {};
     let t0 = performance.now();
-    let k = turn ? await this.orientation(gray, w, h) : 0;
-    if (k) ({ data: gray, w, h } = rot90cw(gray, w, h, k));
-    let skew = estimateSkew(gray, w, h);
+    // orientation and skew both look at the page at ~800 px: shrink it once
+    let small = Math.min(w, h) >= 2 * ORIENT_SIDE ? halve(gray, w, h) : { data: gray, w, h };
+    let k = turn ? await this.orientation(small.data, small.w, small.h) : 0;
+    t.turn_ms = performance.now() - t0; t0 = performance.now();
+    if (k) { ({ data: gray, w, h } = rot90cw(gray, w, h, k)); small = rot90cw(small.data, small.w, small.h, k); }
+    let skew = estimateSkew(small.data, small.w, small.h);
     if (skew) gray = deskew(gray, w, h, skew);
-    t.orient_ms = performance.now() - t0;
+    t.skew_ms = performance.now() - t0;
 
     t0 = performance.now();
     let boxes = await this.detect(gray, w, h);
@@ -471,9 +509,11 @@ export class OcrEngine {
     t0 = performance.now();
     const rec = await this.recognize(gray, w, h, boxes);
     t.rec_ms = performance.now() - t0;
+    const rec_prof = this.prof;
 
     const page = await this.assemble(w, h, boxes, rec, t);
     page.rotation = 90 * k;
+    page.prof = rec_prof;
     page.skew = Math.round(skew * 100) / 100;
     if (skew) {
       for (const ln of page.lines) ln.box = unrotateBox(ln.box, skew, w, h);

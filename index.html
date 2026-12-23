@@ -13,13 +13,14 @@
 <main>
   <nav aria-label="Views">
     <button class="tab active" data-tab="search">Search</button>
+    <button class="tab" data-tab="insights">Insights</button>
     <button class="tab" data-tab="library">Library</button>
   </nav>
 
   <section id="view-search" class="view">
     <div class="hero">
       <h1>Search inside your documents.</h1>
-      <p>Drop in PDFs or images. Text is extracted and OCR'd right here in your browser. Nothing gets uploaded.</p>
+      <p>Drop in PDFs, images or whole folders. Text, names, rules and formulas are pulled out right here in your browser. Nothing gets uploaded.</p>
     </div>
 
     <div class="search-sticky">
@@ -72,7 +73,7 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M20 16v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3"/></svg>
         </div>
         <div>
-          <div class="dz-title">Drop PDFs or images, or <u>browse</u></div>
+          <div class="dz-title">Drop PDFs, images or whole folders, or <u>browse</u> · <u data-folder>pick a folder</u></div>
           <div class="dz-sub">Uses the text layer when it's good and falls back to on-device OCR when it isn't</div>
         </div>
       </div>
@@ -81,6 +82,8 @@
     <div id="queue"></div>
     <div id="results"></div>
   </section>
+
+  <section id="view-insights" class="view hidden"></section>
 
   <section id="view-library" class="view hidden">
     <div class="lib-head">
@@ -107,6 +110,7 @@
 </main>
 
 <input type="file" id="file-input" accept=".pdf,image/*" multiple hidden>
+<input type="file" id="folder-input" webkitdirectory multiple hidden>
 <div id="viewer" class="hidden" role="dialog" aria-modal="true" aria-labelledby="v-title">
   <div class="v-panel">
     <div class="v-bar">

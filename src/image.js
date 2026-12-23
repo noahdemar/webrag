@@ -39,32 +39,58 @@ export function resizeBilinear(gray, w, h, nw, nh) {
   return out;
 }
 
-/** Area-average downscale — cv2.INTER_AREA (used when shrinking). */
-export function resizeArea(gray, w, h, nw, nh) {
+/** Box-filter spans for one axis: out pixel i covers src [lo[i], hi[i]) with
+ *  partial coverage wLo on the first and wHi on the last source pixel. */
+function areaSpans(n, nn) {
+  const r = n / nn, lo = new Int32Array(nn), hi = new Int32Array(nn);
+  const wLo = new Float32Array(nn), wHi = new Float32Array(nn);
+  for (let i = 0; i < nn; i++) {
+    const a = i * r, b = Math.min(n, a + r);
+    lo[i] = Math.floor(a); hi[i] = Math.min(n, Math.ceil(b - 1e-9));
+    wLo[i] = Math.min(b, lo[i] + 1) - a;
+    wHi[i] = hi[i] - 1 > lo[i] ? b - (hi[i] - 1) : 0;
+  }
+  return { lo, hi, wLo, wHi, inv: 1 / r };
+}
+
+/** Area-average downscale — cv2.INTER_AREA (used when shrinking). Separable:
+ *  sum source rows into one accumulator row, then sum that along x. */
+export function resizeArea(gray, w, h, nw, nh, from = 0, stride = w) {
+  // from/stride: shrink a w x h window of a larger plane without copying it out
   const out = new Uint8Array(nw * nh);
-  const sx = w / nw, sy = h / nh;
+  const X = areaSpans(w, nw), Y = areaSpans(h, nh), k = X.inv * Y.inv;
+  const acc = new Float32Array(w);
   for (let y = 0; y < nh; y++) {
-    const y0 = y * sy, y1 = y0 + sy;
-    const iy0 = Math.floor(y0), iy1 = Math.ceil(y1);
+    const y0 = Y.lo[y], y1 = Y.hi[y];
+    acc.fill(0);
+    for (let yy = y0; yy < y1; yy++) {
+      const c = yy === y0 ? Y.wLo[y] : yy === y1 - 1 ? Y.wHi[y] : 1;
+      const row = from + yy * stride;
+      if (c === 1) for (let x = 0; x < w; x++) acc[x] += gray[row + x];
+      else for (let x = 0; x < w; x++) acc[x] += gray[row + x] * c;
+    }
+    const drow = y * nw;
     for (let x = 0; x < nw; x++) {
-      const x0 = x * sx, x1 = x0 + sx;
-      const ix0 = Math.floor(x0), ix1 = Math.ceil(x1);
-      let sum = 0, area = 0;
-      for (let yy = iy0; yy < iy1; yy++) {
-        const cy = Math.min(y1, yy + 1) - Math.max(y0, yy);
-        if (cy <= 0) continue;
-        const row = yy * w;
-        for (let xx = ix0; xx < ix1; xx++) {
-          const cx = Math.min(x1, xx + 1) - Math.max(x0, xx);
-          if (cx <= 0) continue;
-          sum += gray[row + xx] * cx * cy;
-          area += cx * cy;
-        }
+      const a = X.lo[x], b = X.hi[x];
+      let v = acc[a] * X.wLo[x];
+      if (b - 1 > a) {
+        for (let xx = a + 1; xx < b - 1; xx++) v += acc[xx];
+        v += acc[b - 1] * X.wHi[x];
       }
-      out[y * nw + x] = area > 0 ? (sum / area) | 0 : 255;
+      out[drow + x] = Math.min(255, v * k + 1e-3);   // rounding can nudge white past 255 and wrap
     }
   }
   return out;
+}
+
+/** Exact 2x2 average: a cheap first step for models that see the page small. */
+export function halve(gray, w, h) {
+  const hw = w >> 1, hh = h >> 1, out = new Uint8Array(hw * hh);
+  for (let y = 0, o = 0; y < hh; y++) {
+    let a = 2 * y * w, b = a + w;
+    for (let x = 0; x < hw; x++, a += 2, b += 2) out[o++] = (gray[a] + gray[a + 1] + gray[b] + gray[b + 1] + 2) >> 2;
+  }
+  return { data: out, w: hw, h: hh };
 }
 
 /** cv2.resize choosing INTER_AREA down / INTER_LINEAR up, like the pipeline. */
@@ -120,76 +146,65 @@ export function rotatePage(gray, w, h, deg) {
   const rad = (deg * Math.PI) / 180;
   const cos = Math.cos(rad), sin = Math.sin(rad);
   const cx = w / 2, cy = h / 2;
-  // inverse map: for each dst pixel, source location
+  // inverse map: dst = R(+deg) src  =>  src = R(-deg) dst, stepped along each row
   const out = new Uint8Array(w * h);
+  const xm = w - 1, ym = h - 1;
   for (let y = 0; y < h; y++) {
-    const dy = y - cy;
-    for (let x = 0; x < w; x++) {
-      const dx = x - cx;
-      // dst = R(+deg) src  =>  src = R(-deg) dst
-      const sx = cos * dx + sin * dy + cx;
-      const sy = -sin * dx + cos * dy + cy;
-      const x0 = Math.floor(sx), y0 = Math.floor(sy);
-      const wx = sx - x0, wy = sy - y0;
-      // BORDER_REPLICATE: clamp
-      const xa = Math.max(0, Math.min(w - 1, x0));
-      const xb = Math.max(0, Math.min(w - 1, x0 + 1));
-      const ya = Math.max(0, Math.min(h - 1, y0));
-      const yb = Math.max(0, Math.min(h - 1, y0 + 1));
-      const p00 = gray[ya * w + xa], p01 = gray[ya * w + xb];
-      const p10 = gray[yb * w + xa], p11 = gray[yb * w + xb];
-      out[y * w + x] =
-        (p00 * (1 - wx) + p01 * wx) * (1 - wy) + (p10 * (1 - wx) + p11 * wx) * wy;
+    const dy = y - cy, bx = sin * dy + cx - cos * cx, by = cos * dy + cy + sin * cx;
+    for (let x = 0, o = y * w; x < w; x++, o++) {
+      const sx = bx + cos * x, sy = by - sin * x;
+      if (sx >= 0 && sy >= 0 && sx < xm && sy < ym) {
+        const x0 = sx | 0, y0 = sy | 0, wx = sx - x0, wy = sy - y0, i = y0 * w + x0;
+        const a = gray[i], b = gray[i + 1], c = gray[i + w], d = gray[i + w + 1];
+        const t = a + (b - a) * wx;
+        out[o] = t + (c + (d - c) * wx - t) * wy;
+      } else {   // BORDER_REPLICATE
+        const qx = sx < 0 ? 0 : sx > xm ? xm : Math.round(sx), qy = sy < 0 ? 0 : sy > ym ? ym : Math.round(sy);
+        out[o] = gray[qy * w + qx];
+      }
     }
   }
   return out;
 }
 
 const DESKEW_MAX = 5.0, DESKEW_MIN = 0.3;
+const INK_MIN = 0.25;   // above paper tint and scanner noise
 
 /** Degrees (CCW) that straighten the text rows — port of pipeline.estimate_skew. */
 export function estimateSkew(gray, w, h, side = 800) {
   const s = side / Math.max(h, w);
   const small = resizeArea(gray, w, h, Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)));
   const sw = Math.max(1, Math.round(w * s)), sh = Math.max(1, Math.round(h * s));
-  const ink = new Float32Array(sw * sh);
-  let mean = 0;
-  for (let i = 0; i < ink.length; i++) { ink[i] = (255 - small[i]) / 255; mean += ink[i]; }
-  mean /= ink.length;
-  if (mean < 0.003) return 0.0;
-
-  // rotate a float ink map (bilinear, replicate border), then row-profile sharpness
-  const rotF = (a) => {
-    const rad = (a * Math.PI) / 180, cos = Math.cos(rad), sin = Math.sin(rad);
-    const cx = sw / 2, cy = sh / 2;
-    const out = new Float32Array(sw * sh);
-    for (let y = 0; y < sh; y++) {
-      const dy = y - cy;
-      for (let x = 0; x < sw; x++) {
-        const dx = x - cx;
-        const sx = cos * dx + sin * dy + cx;
-        const sy = -sin * dx + cos * dy + cy;
-        const x0 = Math.floor(sx), y0 = Math.floor(sy);
-        const wx = sx - x0, wy = sy - y0;
-        const xa = Math.max(0, Math.min(sw - 1, x0));
-        const xb = Math.max(0, Math.min(sw - 1, x0 + 1));
-        const ya = Math.max(0, Math.min(sh - 1, y0));
-        const yb = Math.max(0, Math.min(sh - 1, y0 + 1));
-        const p00 = ink[ya * sw + xa], p01 = ink[ya * sw + xb];
-        const p10 = ink[yb * sw + xa], p11 = ink[yb * sw + xb];
-        out[y * sw + x] = (p00 * (1 - wx) + p01 * wx) * (1 - wy) + (p10 * (1 - wx) + p11 * wx) * wy;
+  // Row-profile sharpness at angle a only needs each ink pixel's rotated y, so
+  // project the ink pixels instead of resampling the whole page per angle.
+  let mean = 0, n = 0;
+  const px = new Float32Array(sw * sh), py = new Float32Array(sw * sh), pv = new Float32Array(sw * sh);
+  // Four neighbours in a row move together (within 0.15 px at 5 degrees), so they
+  // count as one point.
+  for (let y = 0, i = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x += 4) {
+      let ink = 0;
+      for (const e = Math.min(sw, x + 4) - x + i; i < e; i++) {
+        const v = (255 - small[i]) / 255;
+        mean += v;
+        if (v > INK_MIN) ink += v;
       }
+      if (ink) { px[n] = x + 1.5 - sw / 2; py[n] = y - sh / 2; pv[n++] = ink; }
     }
-    return out;
-  };
+  }
+  if (mean / (sw * sh) < 0.003) return 0.0;
+  const prof = new Float64Array(sh + 2);
   const sharpness = (a) => {
-    const r = rotF(a);
-    let acc = 0;
-    for (let y = 1; y < sh; y++) {
-      let d = 0, p0 = 0, p1 = 0;
-      for (let x = 0; x < sw; x++) { p0 += r[(y - 1) * sw + x]; p1 += r[y * sw + x]; }
-      d = p1 - p0; acc += d * d;
+    const rad = (a * Math.PI) / 180, cos = Math.cos(rad), sin = Math.sin(rad), oy = sh / 2;
+    prof.fill(0);
+    for (let i = 0; i < n; i++) {
+      const y = sin * px[i] + cos * py[i] + oy;
+      if (y < 0 || y >= sh) continue;
+      const y0 = y | 0, f = (y - y0) * pv[i];
+      prof[y0] += pv[i] - f; prof[y0 + 1] += f;
     }
+    let acc = 0;
+    for (let y = 1; y < sh; y++) { const d = prof[y] - prof[y - 1]; acc += d * d; }
     return acc;
   };
   let best = -DESKEW_MAX, bestS = -Infinity;

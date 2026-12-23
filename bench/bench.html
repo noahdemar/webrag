@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><title>bench</title>
+<pre>Open the console:
+  await hard()                     tuning pages: pages/s and checks passed
+  await hard({set: "held"})        held-out pages, for reporting
+  sweep([{gpu:4,total:4}, {gpu:8,total:8}], {limit: 54})   then: await wait()
+  await shapes()                   recogniser cost by batch shape
+Needs python3 tools/get_hard_pdfs.py first.</pre>
+<script type="module" src="hard.js"></script><script type="module" src="micro.js"></script>

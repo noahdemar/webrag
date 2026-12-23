@@ -1,10 +1,14 @@
 # Webrag (we brag)
 
-Private, in-browser search for PDFs and scanned images. Drop files in and search them by exact words/regex or fuzzily (optionally by meaning too), then jump to the source page with the match highlighted on the original document. Nothing is uploaded. Parsing, OCR, indexing and search all run on your machine.
+Private, in-browser reading and search for PDFs and scanned images. Drop in files or whole folders. Webrag reads every page in parallel, picks out names, rules and formulas, links different spellings of the same name, and lets you search it all and jump to the highlighted source page. Nothing is uploaded and no API is called: OCR, entity recognition, indexing and search all run on your machine.
 
 ## Features
 
 - **Text extraction with OCR fallback.** Uses the PDF text layer when it's trustworthy and falls back to on-device OCR (ONNX models in `models/`) when it isn't. Lines are put into reading order by a small layout model.
+- **Parallel, bulk extraction.** Each page goes to a pool of workers that own it end to end: render, OCR, reading order, rules. Many documents share the pool, a failed page is retried once and then reported, and a job cut short by a reload picks up where it stopped. See [Speed](#speed).
+- **Entities.** A compact [GLiNER](https://github.com/urchade/GLiNER) model (48 MB, in `models/ner/`) finds people, organizations, places, products and laws. The labels are plain words, so you can ask for "drug, court case, chemical" instead. Dates, money, percentages, durations and contact details come from patterns and are normalised.
+- **Entity linking.** `Toys "R" Us, Inc.`, `ToysRUs` and `Toys are Us` become one entity across all documents. Links come from legal forms, sound-alike letters, acronyms, short forms, typos and OCR slips, and each alias says why it was linked. It is cautious: Windows 11 and Windows 12 stay apart.
+- **Rules, formulas and dense facts.** Obligations, prohibitions, permissions, conditions, limits, definitions and formulas are pulled out with their subject and values. Formulas are shown as a crop of the page, because line OCR can garble stacked maths.
 - **Exact / regex search on WebGPU.** A table-driven NFA kernel runs one GPU thread per line. It mirrors a JS implementation that's used when WebGPU isn't available.
 - **Fuzzy search on WebGPU.** Bit-parallel approximate matching (Wu–Manber bitap, up to 3 edits) with an anchored backward pass to recover where each match starts. It ignores case, spaces and hyphens, so `important` finds the OCR-split `im portant` and `villagisation` finds `Villagization`. About 5–15 ms over 18.7k lines, against 70–370 ms for the JS fallback.
 - **Semantic search (opt-in, under Advanced).** Off by default. Nothing is shown, downloaded or run until you switch it on. [EmbeddingGemma-300M](https://huggingface.co/google/embeddinggemma-300m) (q4 ONNX) runs on WebGPU via onnxruntime-web. Pages are split into passages of about 80 words, embedded at 256 dimensions (Matryoshka truncation) and kept in IndexedDB. The model (≈200 MB) downloads once from Hugging Face the first time you turn semantic search on, and is then cached by the browser.
@@ -24,13 +28,44 @@ Then open <http://localhost:8000>. You'll want a browser with WebGPU (recent Chr
 
 Keyboard: `/` focuses search, `Enter` opens the next result page, `←` / `→` step through result pages, `Esc` closes the viewer.
 
+## Speed
+
+Measured on an M1 Max in Chromium with WebGPU, OCR forced on every page, on held-out pages of [olmOCR-bench](https://huggingface.co/datasets/allenai/olmOCR-bench): old scans, tiny print, multi-column layouts, tables and old maths.
+
+| | Pages/s | Checks passed |
+| --- | ---: | ---: |
+| Eight GPU workers (default on 10+ cores) | 11.4 | 58.1% |
+| Same, before tuning | 6.8 | 58.1% |
+
+These are medians of three alternating runs over 104 pages while the machine was also doing other work. The checks are a port of the benchmark's own rules, except that maths is a looser text match, so don't compare the percentage with the public leaderboard. By category, on 181 held-out pages: headers and footers 92%, tables 72%, multi-column order 72%, tiny print 70%, old scans (mostly handwriting) 16%, old maths 10%.
+
+Expect about 6 GB of GPU memory with eight workers and 4 GB with four. Entity recognition shares the GPU, at about 12,000 words/s in bursts and 7,000 sustained. Without WebGPU everything still runs on the CPU, several times slower.
+
+To reproduce: `python3 tools/get_hard_pdfs.py` (262 MB), then open `/bench/bench.html` and follow the page.
+
+## Tests
+
+```bash
+node --test test/*.test.mjs
+```
+
+`test/ner.browser.js` checks the entity model against its Python reference and scores it on nine hand-labelled passages (F1 0.94). Run it from the browser console; the file says how.
+
 ## Layout
 
 ```
 index.html, styles.css    UI
 src/main.js               app wiring: ingest queue, search modes, viewer, exports
 src/pdf-extract.js        pdf.js text layer -> runs -> lines; page rendering
-src/ocr.js, ocr.worker.js OCR + reading-order pipeline (onnxruntime-web)
+src/pool.js               page scheduler: many documents, many workers
+src/page.worker.js        one page end to end: read or render, OCR, analyse
+src/ocr.js, image.js      OCR + reading-order pipeline (onnxruntime-web)
+src/analyse.js            lines -> passages (passages.js), typed values
+                          (patterns.js), rules and formulas (dense.js)
+src/ner.js, ner.worker.js entity model: input building, decoding, inference
+src/lstm-gpu.js           WebGPU LSTM, which onnxruntime-web lacks
+src/link.js, recall.js    entity linking; second look for names already found
+src/insights.js, insights-ui.js   the Insights tab
 src/regex.js, search.js   regex -> NFA tables; JS matcher
 src/gpu-search.js         WebGPU kernels (regex + fuzzy) and buffers
 src/fuzzy.js              fuzzy matcher: normalization, JS reference, WGSL
@@ -38,13 +73,11 @@ src/highlight.js          match -> glyph-accurate rects on the source page
 src/semantic.js           passage chunking, vector store, ranking
 src/embed.worker.js       EmbeddingGemma download/cache + inference
 src/store.js              line store (code-point cells), IndexedDB, OPFS, dumps
+tools/                    rebuild models/ner, fetch the benchmark pages
+bench/, test/             benchmark and tests
 vendor/                   pdf.js, onnxruntime-web, hyparquet-writer, tokenizers.js
 ```
 
-## Third-party
+## Licence
 
-- [pdf.js](https://github.com/mozilla/pdf.js) (Apache-2.0)
-- [onnxruntime-web](https://github.com/microsoft/onnxruntime) 1.30 (MIT). Only the `asyncify` build is used.
-- [hyparquet-writer](https://github.com/hyparam/hyparquet-writer) (MIT), bundled as `vendor/hyparquet-writer.min.mjs`
-- [tokenizers.js](https://github.com/huggingface/tokenizers.js) (Apache-2.0), bundled as `vendor/tokenizers.min.mjs`
-- [EmbeddingGemma](https://ai.google.dev/gemma/docs/embeddinggemma) is fetched at runtime from [onnx-community/embeddinggemma-300m-ONNX](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX) and is subject to the [Gemma Terms of Use](https://ai.google.dev/gemma/terms). It isn't redistributed in this repository.
+[MIT](LICENSE). Bundled libraries and the entity model keep their own licences, listed in [THIRD_PARTY.md](THIRD_PARTY.md).

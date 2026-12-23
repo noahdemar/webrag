@@ -1,11 +1,11 @@
-// App orchestration: file queue -> pdf.js (main) + OCR worker (background),
-// incremental doc store, live search (regex / fuzzy on WebGPU or JS, semantic
+// App orchestration: files -> page-worker pool (pdf.js + OCR + layout, pool.js)
+// -> incremental doc store + entity/rule insights (insights.js), live search (regex / fuzzy on WebGPU or JS, semantic
 // via an embedding worker), source-page viewer with precise highlights,
 // library + dumps (.jsonl, .parquet).
-import {
-  openPdf, pageTextRuns, textLayerOk, runsToLines, renderGray,
-} from "./pdf-extract.js";
-import { rgbaToGray } from "./image.js";
+import { openPdf } from "./pdf-extract.js";
+import { PagePool } from "./pool.js";
+import { Insights } from "./insights.js";
+import { InsightsView } from "./insights-ui.js";
 import { Store } from "./store.js";
 import { compilePattern, literalize } from "./regex.js";
 import { searchAll } from "./search.js";
@@ -32,43 +32,12 @@ const els = {
 
 const DPI = 200;
 
-// ---------- OCR worker RPC ----------
-
-class OcrClient {
-  constructor() {
-    this.worker = new Worker(new URL("./ocr.worker.js", import.meta.url), { type: "module" });
-    this.pending = new Map();
-    this.seq = 0;
-    this.ready = false;
-    this.worker.onmessage = (e) => {
-      const d = e.data;
-      if (d.type === "progress") { setStatus(d.msg); return; }
-      const p = this.pending.get(d.id);
-      if (!p) return;
-      this.pending.delete(d.id);
-      if (d.type === "error") p.rej(new Error(d.error));
-      else p.res(d);
-    };
-    this.worker.onerror = (e) => {
-      const msg = `OCR worker failed: ${e.message || "script load error"} (${(e.filename || "").split("/").pop()}:${e.lineno})`;
-      setStatus(msg);
-      for (const p of this.pending.values()) p.rej(new Error(msg));
-      this.pending.clear();
-    };
-  }
-  call(cmd, payload = {}, transfer = []) {
-    const id = ++this.seq;
-    return new Promise((res, rej) => {
-      this.pending.set(id, { res, rej });
-      this.worker.postMessage({ cmd, id, ...payload }, transfer);
-    });
-  }
-}
-
 // ---------- app state ----------
 
 const store = new Store();
-const ocr = new OcrClient();
+const BASE = new URL("./", location.href).href;
+const pool = new PagePool({ base: BASE });
+const insights = new Insights(store);
 const semantic = new Semantic(store);
 let gpu = null;
 const fileHandles = new Map();   // fileId -> File (this session; OPFS otherwise)
@@ -381,7 +350,8 @@ semantic.addEventListener("change", () => {
 
 // ---------- source-page viewer ----------
 
-const viewer = { pages: [], idx: 0, focus: -1, pdf: null, pdfFileId: null, token: 0 };
+// `marks` (set when opened from Insights) replaces search hits: key -> [{line, ranges}]
+const viewer = { pages: [], idx: 0, focus: -1, marks: null, pdf: null, pdfFileId: null, token: 0 };
 
 async function sourceFile(fileId) {
   let f = fileHandles.get(fileId);
@@ -408,6 +378,7 @@ async function pdfFor(fileId, file) {
 
 /** Open the viewer on a page key; `focusDoc` is scrolled to and emphasised. */
 function openViewer(key, focusDoc = -1) {
+  viewer.marks = null;
   const keys = [...pageHitMap.keys()];
   viewer.pages = keys.length ? keys : [key];
   viewer.idx = Math.max(0, viewer.pages.indexOf(key));
@@ -417,6 +388,16 @@ function openViewer(key, focusDoc = -1) {
   document.body.classList.add("noscroll");
   showViewerPage();
 }
+
+/** Open the viewer on insight spans: marks = Map(pageKey -> [[lineIdx,a,b], …]). */
+function openMarks(marks, key) {
+  viewer.marks = marks;
+  viewer.pages = [...marks.keys()]; viewer.idx = Math.max(0, viewer.pages.indexOf(key)); viewer.focus = -1;
+  els.viewer.classList.remove("hidden");
+  document.body.classList.add("noscroll");
+  showViewerPage();
+}
+const insightsView = new InsightsView($("#view-insights"), { store, insights, openMarks, sourceFile, pdfFor: (id, f) => pdfFor(id, f), download, stamp: () => stamp(), dpi: DPI });
 
 function closeViewer() {
   els.viewer.classList.add("hidden");
@@ -437,12 +418,16 @@ async function showViewerPage() {
   const [fileId, pageStr] = [key.slice(0, key.lastIndexOf(":")), key.slice(key.lastIndexOf(":") + 1)];
   const pageNo = +pageStr;
   const f = store.files.get(fileId);
-  const hits = pageHitMap.get(key) || [];
+  const marks = viewer.marks?.get(key);
+  const idxs = marks && store.pageDocIdxs(fileId, pageNo);
+  const byDoc = new Map();
+  for (const [l, a, b] of marks || []) if (idxs[l] !== undefined) (byDoc.get(idxs[l]) || byDoc.set(idxs[l], []).get(idxs[l])).push([a, b]);
+  const hits = marks ? [...byDoc.keys()] : pageHitMap.get(key) || [];
   els.vTitle.textContent = f ? f.name : "?";
   const nHits = hits.reduce((s, d) => s + (last.res?.[d]?.length || 0), 0);
   els.vSub.textContent = `Page ${pageNo + 1}${f?.pageCount ? ` of ${f.pageCount}` : ""}` +
-    (hits.length ? ` · ${nHits} ${mode === "semantic" ? "line" : "match"}${nHits === 1 ? "" : mode === "semantic" ? "s" : "es"}` : "") +
-    (viewer.pages.length > 1 ? ` · result page ${viewer.idx + 1}/${viewer.pages.length}` : "");
+    (hits.length && !marks ? ` · ${nHits} ${mode === "semantic" ? "line" : "match"}${nHits === 1 ? "" : mode === "semantic" ? "s" : "es"}` : "") +
+    (viewer.pages.length > 1 ? ` · ${marks ? "" : "result "}page ${viewer.idx + 1}/${viewer.pages.length}` : "");
   els.vPrev.disabled = els.vNext.disabled = viewer.pages.length < 2;
   els.vPage.classList.add("loading");
 
@@ -500,11 +485,11 @@ async function showViewerPage() {
   let focusEl = null;
   for (const d of hits) {
     const doc = store.docs[d];
-    const ranges = mode === "semantic" ? [[0, doc.text.length]] : strRanges(d);
+    const ranges = marks ? byDoc.get(d) : mode === "semantic" ? [[0, doc.text.length]] : strRanges(d);
     const rects = lineRangeRects(runs, doc, ranges);
     for (const { rect, exact } of rects) {
       const el = document.createElement("div");
-      el.className = "hl" + (exact ? "" : " approx") + (mode === "semantic" ? " passage" : "") + (d === viewer.focus ? " active" : "");
+      el.className = "hl" + (exact ? "" : " approx") + (mode === "semantic" && !marks ? " passage" : "") + (d === viewer.focus ? " active" : "");
       const pad = 0.12 * (rect[3] - rect[1]);
       el.style.left = (100 * (rect[0] - pad / 2) / W200) + "%";
       el.style.top = (100 * (rect[1] - pad / 2) / H200) + "%";
@@ -652,110 +637,135 @@ addEventListener("resize", () => { pageIndexStale = true; scheduleMapRender(); }
 
 // ---------- file processing ----------
 
-async function processPdf(file, fileId, qel) {
-  const data = await file.arrayBuffer();
-  const doc = await openPdf(data);
-  const n = doc.numPages;
-  store.addFile({ id: fileId, name: file.name, size: file.size, pageCount: n, addedAt: Date.now(), mode: "auto", status: "parsing", lines: 0, note: "" });
-  const canvas = document.createElement("canvas");
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  let nLines = 0, nText = 0, nOcr = 0;
-  const setProgress = (i) => {
-    qel.querySelector(".bar i").style.width = `${(100 * i) / n}%`;
-    qel.querySelector(".qmeta").textContent =
-      `${i}/${n} pages · ${nText} text · ${nOcr} ocr · ${nLines} lines`;
-  };
-  for (let i = 1; i <= n; i++) {
-    let page = null;
-    try {
-      page = await doc.getPage(i);
-    } catch (e) {
-      console.error(`p${i} getPage failed:`, e);
-      store.addPage(fileId, i - 1, []);
-      setProgress(i);
-      continue;
+// Every document goes straight to the pool, which decides page by page what
+// runs where. This side only stores results and reports progress.
+
+const DOC_FILE = /\.(pdf|png|jpe?g|webp|bmp|gif|avif)$/i;
+const isDoc = (f) => DOC_FILE.test(f.name) || f.type === "application/pdf" || f.type.startsWith("image/");
+const job = { docs: 0, docsDone: 0, pages: 0, pagesDone: 0, failed: 0, t0: 0, active: new Map(), raf: 0, hide: 0 };
+
+function drawJob() {
+  if (job.raf) return;
+  job.raf = requestAnimationFrame(() => {
+    job.raf = 0;
+    const Q = els.queue;
+    if (!job.docs) { Q.replaceChildren(); return; }
+    let box = Q.querySelector(".job");
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "qitem job";
+      box.innerHTML = `<div class="name"></div><div class="qmeta"></div><div class="bar"><i></i></div><div class="jobdocs"></div>`;
+      Q.replaceChildren(box);
     }
-    let done = false;
-    const vp = page.getViewport({ scale: DPI / 72 });
-    try {
-      const tl = await pageTextRuns(page, vp);
-      if (textLayerOk(tl)) {
-        const { boxes, texts, contentIdx } = runsToLines(tl.runs);
-        if (texts.length) {
-          const r = await ocr.call("order", {
-            boxes: Array.from(boxes), texts,
-            w: vp.width, h: vp.height, contentIdx,
-          });
-          nLines += r.lines.length; nText++;
-          store.addPage(fileId, i - 1, r.lines);
-          done = true;
-        }
-      }
-    } catch (e) {
-      console.warn(`p${i} text layer failed:`, e);
-    }
-    if (!done) {
-      try {
-        const { gray, w, h } = await renderGray(page, DPI / 72, canvas, ctx);
-        const r = await ocr.call("ocr", { gray: gray.buffer, w, h }, [gray.buffer]);
-        nLines += r.lines.length; nOcr++;
-        store.addPage(fileId, i - 1, r.lines);
-      } catch (e) {
-        console.error(`p${i} ocr failed:`, e);
-        store.addPage(fileId, i - 1, []);
-      }
-    }
-    setProgress(i);
-    page.cleanup();
-    if (i % 8 === 0) await new Promise((r) => setTimeout(r, 0)); // yield to UI
-  }
-  doc.destroy();
-  store.updateFile(fileId, { status: "done", lines: nLines });
+    const s = Math.max(0.5, (performance.now() - job.t0) / 1000), rate = job.pagesDone / s;
+    const left = job.pages - job.pagesDone, over = job.docsDone === job.docs;
+    box.querySelector(".name").textContent = over
+      ? `Read ${job.pagesDone.toLocaleString()} page${job.pagesDone === 1 ? "" : "s"} from ${job.docs.toLocaleString()} document${job.docs === 1 ? "" : "s"} in ${s.toFixed(1)}s`
+      : `Reading ${(job.docs - job.docsDone).toLocaleString()} document${job.docs - job.docsDone === 1 ? "" : "s"}`;
+    box.querySelector(".qmeta").textContent = [
+      `${job.pagesDone.toLocaleString()}${over ? "" : ` of ${job.pages.toLocaleString()}`} pages`,
+      job.pagesDone > 2 ? `${rate.toFixed(1)} pages/s` : "",
+      !over && rate > 0 && left > 20 ? `about ${left / rate > 90 ? Math.round(left / rate / 60) + " min" : Math.ceil(left / rate) + "s"} left` : "",
+      job.failed ? `${job.failed} failed` : "",
+    ].filter(Boolean).join(" · ");
+    box.querySelector(".bar i").style.width = `${job.pages ? (100 * job.pagesDone) / job.pages : 0}%`;
+    const rows = [...job.active.values()].filter((d) => d.pages > 1).slice(0, 4);
+    box.querySelector(".jobdocs").replaceChildren(...(over || job.docs < 2 ? [] : rows.map((d) => {
+      const el = document.createElement("div");
+      el.textContent = `${d.name} — ${d.done}/${d.pages}`;
+      return el;
+    })));
+    clearTimeout(job.hide);
+    if (over) job.hide = setTimeout(() => { Object.assign(job, { docs: 0, docsDone: 0, pages: 0, pagesDone: 0, failed: 0 }); drawJob(); }, 8000);
+  });
 }
 
-async function processImage(file, fileId, qel) {
-  const bmp = await createImageBitmap(file);
-  const canvas = document.createElement("canvas");
-  canvas.width = bmp.width; canvas.height = bmp.height;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  ctx.drawImage(bmp, 0, 0);
-  const img = ctx.getImageData(0, 0, bmp.width, bmp.height);
-  const gray = rgbaToGray(img.data, bmp.width, bmp.height);
-  store.addFile({ id: fileId, name: file.name, size: file.size, pageCount: 1, addedAt: Date.now(), mode: "ocr", status: "parsing", lines: 0, note: "image" });
-  qel.querySelector(".qmeta").textContent = "image · ocr…";
-  const r = await ocr.call("ocr", { gray: gray.buffer, w: bmp.width, h: bmp.height }, [gray.buffer]);
-  store.addPage(fileId, 0, r.lines);
-  qel.querySelector(".bar i").style.width = "100%";
-  qel.querySelector(".qmeta").textContent = `image · ${r.lines.length} lines`;
-  store.updateFile(fileId, { status: "done", lines: r.lines.length });
-}
-
-async function processFile(file) {
-  const qel = document.createElement("div");
-  qel.className = "qitem";
-  qel.innerHTML = `<div class="name"></div><div class="qmeta">queued</div><div class="bar"><i></i></div>`;
-  qel.querySelector(".name").textContent = file.name;
-  els.queue.appendChild(qel);
-  const fileId = crypto.randomUUID();
+async function processFile(file, resume = null) {
+  if (!job.docs) job.t0 = performance.now();
+  const fileId = resume?.id || crypto.randomUUID();
+  const row = { name: file.name, pages: 0, done: 0 };
+  job.docs++; job.active.set(fileId, row);
   fileHandles.set(fileId, file);
   processing.set(fileId, true);
-  updateStats();
-  store.saveOriginal(fileId, file);
-  try {
-    if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
-      await processPdf(file, fileId, qel);
-    } else {
-      await processImage(file, fileId, qel);
-    }
-  } catch (e) {
-    qel.classList.add("err");
-    qel.querySelector(".qmeta").textContent = String(e).slice(0, 120);
-    store.updateFile(fileId, { status: "error", note: String(e).slice(0, 200) });
+  let lines = resume?.lines || 0;
+  const modes = { text: 0, ocr: 0 };
+  if (!resume) {
+    store.addFile({ id: fileId, name: file.name, size: file.size, modified: file.lastModified, pageCount: 0, addedAt: Date.now(), mode: "", status: "parsing", lines: 0, note: "" });
+    store.saveOriginal(fileId, file);
   }
-  processing.delete(fileId);
-  setTimeout(() => qel.remove(), 4000);
+  updateStats(); drawJob();
+  try {
+    const { failed } = await pool.add({
+      docId: fileId, file, skip: resume?.skip,
+      onOpen: ({ pages }) => {
+        const todo = pages - (resume?.skip?.size || 0);
+        row.pages = todo; job.pages += todo;
+        store.updateFile(fileId, { pageCount: pages });
+        drawJob();
+      },
+      onPage: (page, r) => {
+        if (!store.files.has(fileId)) return;            // deleted while reading
+        store.addPage(fileId, page, r.lines, { blocks: r.blocks });
+        insights.addPage(fileId, page, r.lines, r.blocks, r.insights);
+        lines += r.lines.length; modes[r.mode]++;
+        row.done++; job.pagesDone++;
+        drawJob();
+      },
+    });
+    for (const f of failed) { console.error(`${file.name} p${f.page + 1}: ${f.error}`); job.pagesDone++; job.failed++; }
+    store.updateFile(fileId, {
+      status: "done", lines, mode: modes.ocr && modes.text ? "text + ocr" : modes.ocr ? "ocr" : "text",
+      note: failed.length ? `${failed.length} page${failed.length > 1 ? "s" : ""} failed` : "",
+    });
+  } catch (e) {
+    job.failed++;
+    store.updateFile(fileId, { status: "error", note: String(e.message || e).split("\n")[0].slice(0, 200) });
+  }
+  processing.delete(fileId); job.active.delete(fileId); job.docsDone++;
+  drawJob();
   semantic.onFileDone(fileId);
   scheduleSearch();
+}
+
+/** Queue many files; ones already in the library are skipped. */
+function processFiles(files) {
+  const have = new Set([...store.files.values()].filter((f) => f.status !== "error").map((f) => `${f.name}|${f.size}`));
+  let dup = 0, other = 0;
+  for (const f of files) {
+    if (!isDoc(f)) { other++; continue; }
+    const k = `${f.name}|${f.size}`;
+    if (have.has(k)) { dup++; continue; }
+    have.add(k);
+    processFile(f);
+  }
+  if (dup || other) setStatus([dup && `${dup} already in your library`, other && `${other} not a PDF or image`].filter(Boolean).join(" · "));
+}
+
+/** Files from a drop, walking into folders. Entries must be grabbed synchronously. */
+async function droppedFiles(dt) {
+  const roots = [...dt.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (!roots.length) return [...dt.files];
+  const out = [];
+  const walk = async (e) => {
+    if (e.isFile) out.push(await new Promise((a, b) => e.file(a, b)));
+    else {
+      const r = e.createReader();
+      for (;;) { const es = await new Promise((a, b) => r.readEntries(a, b)); if (!es.length) break; for (const x of es) await walk(x); }
+    }
+  };
+  for (const e of roots) await walk(e).catch((x) => console.warn("could not read", e.name, x));
+  return out;
+}
+
+/** Pick up documents that were cut short by a reload or crash. */
+async function resumeUnfinished() {
+  for (const f of [...store.files.values()].filter((f) => f.status === "parsing")) {
+    const file = await sourceFile(f.id);
+    if (!file) { store.updateFile(f.id, { status: "error", note: "interrupted — add the file again" }); continue; }
+    const skip = new Set([...store.pageLines.keys()].filter((k) => k.startsWith(f.id + ":")).map((k) => +k.slice(k.lastIndexOf(":") + 1)));
+    const lines = [...skip].reduce((n, p) => n + store.pageDocIdxs(f.id, p).length, 0);
+    processFile(file, { id: f.id, skip, lines });
+  }
 }
 
 // ---------- library ----------
@@ -838,6 +848,7 @@ const exportParquet = () => busy(els.parquetBtn, "Exporting…", async () => {
 
 const importDump = (file) => busy(els.importBtn, "Importing…", async () => {
   const n = await store.importDump(await file.text());
+  insights.restore();
   setStatus(`imported ${n} file(s) from dump`);
   scheduleSearch();
 });
@@ -883,6 +894,8 @@ function switchTab(name) {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
   $("#view-search").classList.toggle("hidden", name !== "search");
   $("#view-library").classList.toggle("hidden", name !== "library");
+  $("#view-insights").classList.toggle("hidden", name !== "insights");
+  insightsView.show(name === "insights");
   if (name === "library") renderLibrary();
 }
 
@@ -904,9 +917,10 @@ async function boot() {
   const prevent = (e) => { e.preventDefault(); e.stopPropagation(); };
   ["dragenter", "dragover"].forEach((ev) => document.addEventListener(ev, (e) => { prevent(e); dz.classList.add("drag"); }));
   ["dragleave", "drop"].forEach((ev) => document.addEventListener(ev, (e) => { prevent(e); if (ev === "drop" || e.target === document) dz.classList.remove("drag"); }));
-  document.addEventListener("drop", (e) => { [...e.dataTransfer.files].forEach(processFile); });
-  dz.onclick = () => els.fileInput.click();
-  els.fileInput.onchange = () => { [...els.fileInput.files].forEach(processFile); els.fileInput.value = ""; };
+  document.addEventListener("drop", async (e) => processFiles(await droppedFiles(e.dataTransfer)));
+  const folderInput = $("#folder-input");
+  dz.onclick = (e) => (e.target.closest("[data-folder]") ? folderInput : els.fileInput).click();
+  for (const inp of [els.fileInput, folderInput]) inp.onchange = () => { processFiles([...inp.files]); inp.value = ""; };
 
   document.addEventListener("keydown", (e) => {
     const open = !els.viewer.classList.contains("hidden");
@@ -941,7 +955,8 @@ async function boot() {
     const id = e.target.dataset?.del;
     if (id && confirm("Delete this file and its extracted text?")) {
       fileHandles.delete(id);
-      store.deleteFile(id).then(() => { semantic.onFileDeleted(id); renderLibrary(); scheduleSearch(); });
+      pool.cancel(id);
+      store.deleteFile(id).then(() => { semantic.onFileDeleted(id); insights.forget(id); renderLibrary(); scheduleSearch(); });
     }
   });
   els.exportBtn.onclick = exportDump;
@@ -949,7 +964,7 @@ async function boot() {
   els.importBtn.onclick = () => els.importFile.click();
   els.importFile.onchange = () => { if (els.importFile.files[0]) importDump(els.importFile.files[0]); els.importFile.value = ""; };
   els.clearBtn.onclick = () => {
-    if (confirm("Delete ALL stored files and extracted text?")) { fileHandles.clear(); store.clearAll(); semantic.clear(); }
+    if (confirm("Delete ALL stored files and extracted text?")) { fileHandles.clear(); for (const id of store.files.keys()) pool.cancel(id); store.clearAll(); semantic.clear(); insights.forget(); }
   };
 
   store.addEventListener("docs", () => { updateStats(); if (els.q.value.trim() && mode !== "semantic") scheduleSearch(); scheduleMapRender(); });
@@ -959,6 +974,7 @@ async function boot() {
   await store.init();
   window.__store = store; // debug: inspect docs/pages in devtools
   window.__semantic = semantic;
+  window.__insights = insights; window.__pool = pool; window.__add = processFiles;
   updateStats();
   if (semanticAllowed) semantic.init();
 
@@ -966,13 +982,13 @@ async function boot() {
   gpu = await GpuSearch.create();
 
   setStatus("warming OCR engine…");
+  insights.start(BASE).catch((e) => console.error("entity model failed to load", e));
+  insights.restore();
   try {
-    const r = await ocr.call("init", {
-      modelsBase: new URL("./", location.href).href,
-      webgpu: new URLSearchParams(location.search).has("gpu"),
-    });
-    setStatus(`ready — ${r.eps.join("+")} · vocab ${r.vocab}`);
+    const r = await pool.start();
+    setStatus(`ready — ${r.total} readers${r.gpu ? `, ${r.gpu} on the GPU` : ""}`);
     setTimeout(() => { if (!els.q.value.trim()) setStatus(""); }, 4000);
+    resumeUnfinished();
   } catch (e) {
     setStatus("OCR engine failed to load: " + String(e).slice(0, 100));
   }
