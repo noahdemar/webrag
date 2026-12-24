@@ -1,9 +1,6 @@
-// Document store: extracted lines -> fixed-size code-point cells (handwired
-// json-search style), backed by IndexedDB for persistence + JSONL dumps.
-//
-// Doc = one text line. cells[d*CAP .. d*CAP+CAP) = code points; docLen[d] =
-// real length (capped at CAP for the kernel; `fullLen` keeps the truth).
-import { CAP } from "./gpu-search.js";
+// Document store: extracted lines, backed by IndexedDB for persistence + JSONL
+// dumps. Doc = one text line. Lines are only appended; `epoch` changes when they
+// are renumbered (a file was deleted), so search knows to start over.
 
 const DB_NAME = "localscrape", DB_VER = 2;
 
@@ -33,28 +30,16 @@ async function originalsDir() {
 const tx = (db, store, mode) => db.transaction(store, mode).objectStore(store);
 const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 
-function textToCells(text) {
-  const cps = new Uint32Array(CAP);
-  let len = 0, full = 0;
-  for (const ch of text) {
-    full++;
-    if (len < CAP) cps[len++] = ch.codePointAt(0);
-  }
-  return { cps, len, full };
-}
-
 export class Store extends EventTarget {
   constructor() {
     super();
     this.docs = [];            // {fileId, fileName, page, lineIdx, box, text, fullLen}
-    this.docLen = new Uint32Array(0);
-    this.cells = new Uint32Array(0);
-    this.cellUsed = 0;
+    this.epoch = 0;
     this.files = new Map();    // id -> {id,name,size,pageCount,lines,mode,status,addedAt,note}
     this.pageLines = new Map(); // `${fileId}:${page}` -> [docIdx]
     this.pageBlocks = new Map(); // `${fileId}:${page}` -> [{label, n}] layout blocks
     this.db = null;
-    this.dirty = false;        // cells changed since last upload
+    this.dirty = false;        // lines changed since the last search
   }
 
   async init() {
@@ -122,27 +107,13 @@ export class Store extends EventTarget {
     if (blocks) this.pageBlocks.set(key, blocks);
     for (const ln of lines) {
       if (!ln.text || !ln.text.trim()) continue;
-      const { cps, len, full } = textToCells(ln.text);
+      let full = 0; for (const _ of ln.text) full++;       // code points
       const d = this.docs.length;
       this.docs.push({
         fileId, fileName, page,
         lineIdx: idxs.length, box: ln.box, text: ln.text, fullLen: full,
       });
       idxs.push(d);
-      if (this.cellUsed + CAP > this.cells.length) {
-        const ncap = Math.max(this.cells.length * 2, 1 << 16, this.cellUsed + CAP);
-        const nc = new Uint32Array(ncap);
-        nc.set(this.cells.subarray(0, this.cellUsed));
-        this.cells = nc;
-      }
-      this.cells.set(cps, this.cellUsed);
-      this.cellUsed += CAP;
-      if (this.docLen.length <= d) {
-        const nd = new Uint32Array(Math.max(this.docLen.length * 2, 1024, d + 1));
-        nd.set(this.docLen);
-        this.docLen = nd;
-      }
-      this.docLen[d] = len;
     }
     this.dirty = true;
     if (persist && this.db) {
@@ -167,28 +138,19 @@ export class Store extends EventTarget {
   }
 
   async deleteFile(id) {
-    // drop docs belonging to the file (rebuild cells)
+    // drop docs belonging to the file
     const keep = [];
-    const newDocLen = new Uint32Array(this.docs.length);
-    const newCells = new Uint32Array(this.cells.length);
-    let used = 0;
     this.pageLines = new Map();
-    this.docs.forEach((doc, d) => {
+    this.docs.forEach((doc) => {
       if (doc.fileId === id) return;
       const nd = keep.length;
       keep.push(doc);
-      newDocLen[nd] = this.docLen[d];
-      newCells.set(this.cells.subarray(d * CAP, d * CAP + CAP), used);
-      used += CAP;
       const key = `${doc.fileId}:${doc.page}`;
       let idxs = this.pageLines.get(key);
       if (!idxs) { idxs = []; this.pageLines.set(key, idxs); }
       idxs.push(nd);
     });
-    this.docs = keep;
-    this.docLen = newDocLen;
-    this.cells = newCells;
-    this.cellUsed = used;
+    this.docs = keep; this.epoch++;
     this.files.delete(id);
     for (const k of [...this.pageBlocks.keys()]) if (k.startsWith(id + ":")) this.pageBlocks.delete(k);
     this.dirty = true;
@@ -205,8 +167,7 @@ export class Store extends EventTarget {
   }
 
   async clearAll() {
-    this.docs = []; this.docLen = new Uint32Array(0);
-    this.cells = new Uint32Array(0); this.cellUsed = 0;
+    this.docs = []; this.epoch++;
     this.files.clear(); this.pageLines.clear(); this.pageBlocks.clear();
     this.dirty = true;
     this.dropOriginals();

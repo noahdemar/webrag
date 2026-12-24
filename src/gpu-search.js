@@ -1,9 +1,16 @@
 // WebGPU search backend: table-driven NFA kernel, one thread per document.
 // Mirrors src/search.js exactly: leftmost-longest non-overlapping, never empty.
+//
+// Lines live in fixed-size blocks, each with its own buffers. A single buffer for
+// the whole library runs into the GPU's binding limit (128 MB by default, 65,536
+// lines), and blocks also mean new lines are appended without re-sending old ones.
 import { FUZZY_WGSL } from "./fuzzy.js";
+import { CAP, encodeLine } from "./search.js";
+import { checked } from "./rec-gpu.js";
 
-export const CAP = 512;
 export const MAX_MATCHES = 32;
+const BLOCK = 8192;                    // lines per block: 16 MB of cells
+const STRIDE = 1 + 2 * MAX_MATCHES;    // output words per line
 
 const WGSL = /* wgsl */ `
 struct Params {
@@ -165,13 +172,10 @@ export class GpuSearch {
       compute: { module: this.fuzzyModule, entryPoint: "main" },
     });
     this.fuzzyParams = new Uint32Array(8);
-    this.fuzzyParamsBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.fuzzyPatBuf = device.createBuffer({ size: 128, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    this.cellCap = 0; this.docCap = 0;
-    this.cellsBuf = null; this.docLenBuf = null; this.outBuf = null; this.readBuf = null;
-    this.nDocs = 0;
+    this.blocks = [];                  // {cells, len, params, out, read}
+    this.nDocs = 0; this.epoch = -1;
     this.tableBufs = null;
-    this.outStride = 1 + 2 * MAX_MATCHES;
   }
 
   mkBuf(arr, usage) {
@@ -208,116 +212,84 @@ export class GpuSearch {
       tab.acceptMask[0], tab.acceptMask[1],
       MAX_MATCHES, 0, 0, 0,
     ]);
-    this.paramsBuf = this.mkBuf(this.params, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     this.tab = tab;
   }
 
-  /** (Re)upload the document cells. Called when docs change. */
-  setDocs(cells, docLen) {
-    const n = docLen.length;
+  /** Bring the GPU up to date with store.docs. Lines are only ever appended,
+   *  except when `epoch` changes (a file was deleted): then start over. */
+  async sync(docs, epoch) {
+    if (epoch !== this.epoch || docs.length < this.nDocs) { this.nDocs = 0; this.epoch = epoch; }
+    const n = docs.length;
+    if (n === this.nDocs && this.blocks.length === Math.ceil(n / BLOCK)) return;
+    const { queue } = this.device;
+    this.scratch ||= new Uint32Array(BLOCK * CAP);
+    await checked(this.device, () => {
+      for (let d = this.nDocs; d < n;) {
+        const b = Math.floor(d / BLOCK), first = d % BLOCK, count = Math.min(BLOCK - first, n - d), len = new Uint32Array(count);
+        const block = (this.blocks[b] ||= this.mkBlock());
+        for (let i = 0; i < count; i++) len[i] = encodeLine(docs[d + i].text, this.scratch, i * CAP);
+        queue.writeBuffer(block.cells, first * CAP * 4, this.scratch, 0, count * CAP);
+        queue.writeBuffer(block.len, first * 4, len);
+        d += count;
+      }
+      for (const x of this.blocks.splice(Math.ceil(n / BLOCK))) for (const k in x) x[k].destroy();
+    });
     this.nDocs = n;
-    if (!n) return;
-    const neededCells = n * CAP, neededOut = n * this.outStride;
-    if (neededCells > this.cellCap) {
-      if (this.cellsBuf) this.cellsBuf.destroy();
-      const cap = Math.max(neededCells, this.cellCap * 2, 1 << 16);
-      this.cellsBuf = this.device.createBuffer({
-        size: cap * 4,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-      this.cellCap = cap;
-    }
-    if (neededOut > this.docCap * this.outStride) {
-      if (this.outBuf) this.outBuf.destroy();
-      if (this.readBuf) this.readBuf.destroy();
-      const cap = Math.max(n, this.docCap * 2, 1024);
-      this.outBuf = this.device.createBuffer({
-        size: cap * this.outStride * 4,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-      });
-      this.readBuf = this.device.createBuffer({
-        size: cap * this.outStride * 4,
-        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-      });
-      this.docLenBuf = this.device.createBuffer({
-        size: cap * 4,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-      this.docCap = cap;
-    }
-    this.device.queue.writeBuffer(this.cellsBuf, 0, cells.buffer, cells.byteOffset, n * CAP * 4);
-    this.device.queue.writeBuffer(this.docLenBuf, 0, docLen.buffer, docLen.byteOffset, n * 4);
+  }
+  mkBlock() {
+    const S = GPUBufferUsage.STORAGE, DST = GPUBufferUsage.COPY_DST, mk = (size, usage) => this.device.createBuffer({ size, usage });
+    return {
+      cells: mk(BLOCK * CAP * 4, S | DST), len: mk(BLOCK * 4, S | DST), params: mk(64, GPUBufferUsage.UNIFORM | DST),
+      out: mk(BLOCK * STRIDE * 4, S | GPUBufferUsage.COPY_SRC), read: mk(BLOCK * STRIDE * 4, GPUBufferUsage.MAP_READ | DST),
+    };
   }
 
   /** Run the regex kernel; returns Array(nDocs) of [s,e) spans (null when none). */
   async run() {
-    const { device, nDocs } = this;
-    if (!nDocs || !this.tab) return [];
-    this.params[0] = nDocs;   // nDocs arrives via setDocs after setPattern
-    this.device.queue.writeBuffer(this.paramsBuf, 0, this.params);
-    const bind = device.createBindGroup({
-      layout: this.pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.paramsBuf } },
-        { binding: 1, resource: { buffer: this.cellsBuf } },
-        { binding: 2, resource: { buffer: this.docLenBuf } },
-        { binding: 3, resource: { buffer: this.tableBufs.kindCls } },
-        { binding: 4, resource: { buffer: this.tableBufs.fire } },
-        { binding: 5, resource: { buffer: this.tableBufs.cpBmp } },
-        { binding: 6, resource: { buffer: this.tableBufs.clsRanges } },
-        { binding: 7, resource: { buffer: this.tableBufs.clsRangeOff } },
-        { binding: 8, resource: { buffer: this.outBuf } },
-      ],
-    });
-    return this.dispatch(this.pipeline, bind, false);
+    if (!this.nDocs || !this.tab) return [];
+    const t = this.tableBufs;
+    return this.dispatch(this.pipeline, this.params, (b) => [b.params, b.cells, b.len, t.kindCls, t.fire, t.cpBmp, t.clsRanges, t.clsRangeOff, b.out], false);
   }
 
   /** Run the fuzzy kernel for f = compileFuzzy(...); spans are [s,e,errors]. */
   async runFuzzy(f) {
-    const { device, nDocs } = this;
     if (!this.fuzzyPipeline) throw new Error("fuzzy kernel unavailable");
-    if (!nDocs) return [];
-    this.fuzzyParams.set([nDocs, CAP, f.cps.length, f.k, MAX_MATCHES, 0, 0, 0]);
-    device.queue.writeBuffer(this.fuzzyParamsBuf, 0, this.fuzzyParams);
-    device.queue.writeBuffer(this.fuzzyPatBuf, 0, f.cps);
-    const bind = device.createBindGroup({
-      layout: this.fuzzyPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.fuzzyParamsBuf } },
-        { binding: 1, resource: { buffer: this.cellsBuf } },
-        { binding: 2, resource: { buffer: this.docLenBuf } },
-        { binding: 3, resource: { buffer: this.fuzzyPatBuf } },
-        { binding: 4, resource: { buffer: this.outBuf } },
-      ],
-    });
-    return this.dispatch(this.fuzzyPipeline, bind, true);
+    if (!this.nDocs) return [];
+    this.fuzzyParams.set([0, CAP, f.cps.length, f.k, MAX_MATCHES, 0, 0, 0]);
+    this.device.queue.writeBuffer(this.fuzzyPatBuf, 0, f.cps);
+    return this.dispatch(this.fuzzyPipeline, this.fuzzyParams, (b) => [b.params, b.cells, b.len, this.fuzzyPatBuf, b.out], true);
   }
 
-  async dispatch(pipeline, bind, fuzzy) {
-    const { device, nDocs } = this;
-    const enc = device.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bind);
-    pass.dispatchWorkgroups(Math.ceil(nDocs / 64));
-    pass.end();
-    const outBytes = nDocs * this.outStride * 4;
-    enc.copyBufferToBuffer(this.outBuf, 0, this.readBuf, 0, outBytes);
-    device.queue.submit([enc.finish()]);
-    await this.readBuf.mapAsync(GPUMapMode.READ, 0, outBytes);
-    const raw = new Uint32Array(this.readBuf.getMappedRange(0, outBytes));
-    const res = new Array(nDocs);
-    for (let d = 0; d < nDocs; d++) {
-      const n = raw[d * this.outStride];
-      if (!n) { res[d] = null; continue; }
-      const spans = [];
-      for (let k = 0; k < Math.min(n, MAX_MATCHES); k++) {
-        const a = raw[d * this.outStride + 1 + 2 * k], e = raw[d * this.outStride + 2 + 2 * k];
-        spans.push(fuzzy ? [a & 0xffff, e, a >>> 16] : [a, e]);
+  /** One dispatch per block. params[0] is the number of lines in the block. */
+  async dispatch(pipeline, params, buffers, fuzzy) {
+    const { device, nDocs, blocks } = this, count = (b) => Math.min(BLOCK, nDocs - b * BLOCK);
+    // WebGPU doesn't throw when it rejects work, it just leaves the output empty:
+    // without this check a failed search looks like "no matches"
+    await checked(device, () => {
+      const enc = device.createCommandEncoder(), pass = enc.beginComputePass();
+      pass.setPipeline(pipeline);
+      blocks.forEach((x, b) => {
+        params[0] = count(b);
+        device.queue.writeBuffer(x.params, 0, params);
+        pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: buffers(x).map((buffer, binding) => ({ binding, resource: { buffer } })) }));
+        pass.dispatchWorkgroups(Math.ceil(count(b) / 64));
+      });
+      pass.end();
+      blocks.forEach((x, b) => enc.copyBufferToBuffer(x.out, 0, x.read, 0, count(b) * STRIDE * 4));
+      device.queue.submit([enc.finish()]);
+    });
+    await Promise.all(blocks.map((x, b) => x.read.mapAsync(GPUMapMode.READ, 0, count(b) * STRIDE * 4)));
+    const res = new Array(nDocs).fill(null);
+    blocks.forEach((x, b) => {
+      const n = count(b), raw = new Uint32Array(x.read.getMappedRange(0, n * STRIDE * 4));
+      for (let i = 0; i < n; i++) {
+        const at = i * STRIDE, m = Math.min(raw[at], MAX_MATCHES);
+        if (!m) continue;
+        const spans = (res[b * BLOCK + i] = []);
+        for (let k = 0; k < m; k++) { const a = raw[at + 1 + 2 * k], e = raw[at + 2 + 2 * k]; spans.push(fuzzy ? [a & 0xffff, e, a >>> 16] : [a, e]); }
       }
-      res[d] = spans;
-    }
-    this.readBuf.unmap();
+      x.read.unmap();
+    });
     return res;
   }
 }

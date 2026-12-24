@@ -1,9 +1,18 @@
 // Table-driven NFA interpreter — mirrors the WGSL kernel exactly.
-// Docs: cells Uint32Array nDocs*CAP of code points + docLen Uint32Array.
 // Returns per doc: [[start,end), ...] leftmost-longest non-overlapping matches.
 import { isWord } from "./regex.js";
 
-const CAP = 512;
+export const CAP = 512;                // code points searched per line
+
+/** Write a line's first CAP code points into `out` at `at`; returns how many. */
+export function encodeLine(text, out, at = 0) {
+  let n = 0;
+  for (let i = 0; i < text.length && n < CAP; i++) {
+    const c = text.codePointAt(i); if (c > 0xffff) i++;
+    out[at + n++] = c;
+  }
+  return n;
+}
 
 function classesOf(tab, cp) {
   if (cp < 65536) return tab.cpBmp[cp];
@@ -74,19 +83,11 @@ export function searchDoc(tab, cells, len) {
   return out;
 }
 
-/**
- * Search all docs. cells Uint32Array (nDocs*CAP), docLen Uint32Array(nDocs).
- * maxMatchesPerDoc caps output size. Returns Array(nDocs) of span arrays.
- */
-export function searchAll(tab, cells, docLen, maxMatchesPerDoc = 64, onDoc = null) {
-  const n = docLen.length;
-  const res = new Array(n);
-  for (let d = 0; d < n; d++) {
-    const len = docLen[d];
-    if (!len) { res[d] = null; continue; }
-    const spans = searchDoc(tab, cells.subarray(d * CAP, d * CAP + len), len);
-    res[d] = spans.length ? spans.slice(0, maxMatchesPerDoc) : null;
-    if (onDoc && (d & 0x3ff) === 0) onDoc(d, n);
-  }
-  return res;
+/** Search all docs ([{text}]). Returns Array(nDocs) of span arrays, null when none. */
+export function searchAll(tab, docs, maxMatchesPerDoc = 64) {
+  const cells = new Uint32Array(CAP);
+  return docs.map((doc) => {
+    const spans = searchDoc(tab, cells, encodeLine(doc.text, cells));
+    return spans.length ? spans.slice(0, maxMatchesPerDoc) : null;
+  });
 }

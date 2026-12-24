@@ -138,7 +138,7 @@ function parse(src) {
         lo = e.cp;
       } else {
         lo = src.codePointAt(i);
-        i += src[i] <= "\uffff" ? 1 : 2;
+        i += lo > 0xffff ? 2 : 1;
       }
       // range?
       if (src[i] === "-" && src[i + 1] !== "]") {
@@ -150,7 +150,7 @@ function parse(src) {
           hi = e.cp;
         } else {
           hi = src.codePointAt(i);
-          i += src[i] <= "\uffff" ? 1 : 2;
+          i += hi > 0xffff ? 2 : 1;
         }
         if (hi < lo) throw err("range out of order");
         ranges.push([lo, hi]);
@@ -168,7 +168,7 @@ function parse(src) {
       if (src.startsWith("?", i)) {
         // only non-capturing (?:...) accepted; others are unsupported
         if (!src.startsWith("?:", i)) throw err("only (?:...) groups supported");
-        i += 3;
+        i += 2;
       }
       const a = parseAlt();
       if (peek() !== ")") throw err("unclosed (");
@@ -186,7 +186,7 @@ function parse(src) {
     if ("|)".includes(c)) throw err("empty alternative");
     if ("*+?".includes(c)) throw err(`nothing to repeat '${c}'`);
     const cp = src.codePointAt(i);
-    i += src[i] <= "\uffff" ? 1 : 2;
+    i += cp > 0xffff ? 2 : 1;
     return { type: "char", cls: [[cp, cp]] };
   }
 

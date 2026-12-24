@@ -5,6 +5,8 @@
 // both pattern and text, so "important" finds "im portant" and "high-modernist"
 // finds "high modernist". Ends come from bitap; starts from a short anchored
 // backward edit-distance pass. Spans are [s,e) cell indices, like regex search.
+import { CAP, encodeLine } from "./search.js";
+
 export const FUZZY_MAX = 32;   // pattern letters (one u32 bitmask)
 
 /** Case-fold one code point (ASCII, Latin-1, curly quotes). */
@@ -99,15 +101,12 @@ export function fuzzyDoc(pat, k, cells, len, maxOut = 32) {
   return out;
 }
 
-export function fuzzyAll(f, cells, docLen, CAP) {
-  const n = docLen.length, res = new Array(n);
-  for (let d = 0; d < n; d++) {
-    const len = docLen[d];
-    if (!len) { res[d] = null; continue; }
-    const spans = fuzzyDoc(f.cps, f.k, cells.subarray(d * CAP, d * CAP + len), len);
-    res[d] = spans.length ? spans : null;
-  }
-  return res;
+export function fuzzyAll(f, docs) {
+  const cells = new Uint32Array(CAP);
+  return docs.map((doc) => {
+    const spans = fuzzyDoc(f.cps, f.k, cells, encodeLine(doc.text, cells));
+    return spans.length ? spans : null;
+  });
 }
 
 // ---------- WGSL ----------

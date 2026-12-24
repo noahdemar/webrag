@@ -9,7 +9,7 @@ Private, in-browser reading and search for PDFs and scanned images. Drop in file
 - **Entities.** A compact [GLiNER](https://github.com/urchade/GLiNER) model (48 MB, in `models/ner/`) finds people, organizations, places, products and laws. The labels are plain words, so you can ask for "drug, court case, chemical" instead. Dates, money, percentages, durations and contact details come from patterns and are normalised.
 - **Entity linking.** `Toys "R" Us, Inc.`, `ToysRUs` and `Toys are Us` become one entity across all documents. Links come from legal forms, sound-alike letters, acronyms, short forms, typos and OCR slips, and each alias says why it was linked. It is cautious: Windows 11 and Windows 12 stay apart.
 - **Rules, formulas and dense facts.** Obligations, prohibitions, permissions, conditions, limits, definitions and formulas are pulled out with their subject and values. Formulas are shown as a crop of the page, because line OCR can garble stacked maths.
-- **Exact / regex search on WebGPU.** A table-driven NFA kernel runs one GPU thread per line. It mirrors a JS implementation that's used when WebGPU isn't available.
+- **Exact / regex search on WebGPU.** A table-driven NFA kernel runs one GPU thread per line. It mirrors a JS implementation that's used when WebGPU isn't available. Lines are stored in blocks, so the library can grow past the GPU's limit for one buffer.
 - **Fuzzy search on WebGPU.** Bit-parallel approximate matching (Wu–Manber bitap, up to 3 edits) with an anchored backward pass to recover where each match starts. It ignores case, spaces and hyphens, so `important` finds the OCR-split `im portant` and `villagisation` finds `Villagization`. About 5–15 ms over 18.7k lines, against 70–370 ms for the JS fallback.
 - **Semantic search (opt-in, under Advanced).** Off by default. Nothing is shown, downloaded or run until you switch it on. [EmbeddingGemma-300M](https://huggingface.co/google/embeddinggemma-300m) (q4 ONNX) runs on WebGPU via onnxruntime-web. Pages are split into passages of about 80 words, embedded at 256 dimensions (Matryoshka truncation) and kept in IndexedDB. The model (≈200 MB) downloads once from Hugging Face the first time you turn semantic search on, and is then cached by the browser.
 - **Highlights on the source page.** The viewer re-reads the page's text runs, rebuilds the matched line, and measures glyph advances in the PDF's own font. This gives word-level boxes on the rendered original, including scanned books with an invisible OCR text layer. Pages that only have OCR text fall back to estimated positions inside the line box.
@@ -51,7 +51,7 @@ To reproduce: `python3 tools/get_hard_pdfs.py` (262 MB), then open `/bench/bench
 node --test test/*.test.mjs
 ```
 
-`test/ner.browser.js` checks the entity model against its Python reference and scores it on nine hand-labelled passages (F1 0.94). Run it from the browser console; the file says how.
+`test/ner.browser.js` checks the entity model against its Python reference and scores it on nine hand-labelled passages (F1 0.94). Run it from the browser console; the file says how. `test/search.browser.js` checks GPU search against the JavaScript version on up to 150,000 lines.
 
 ## Layout
 
@@ -76,7 +76,7 @@ src/fuzzy.js              fuzzy matcher: normalization, JS reference, WGSL
 src/highlight.js          match -> glyph-accurate rects on the source page
 src/semantic.js           passage chunking, vector store, ranking
 src/embed.worker.js       EmbeddingGemma download/cache + inference
-src/store.js              line store (code-point cells), IndexedDB, OPFS, dumps
+src/store.js              line store, IndexedDB, OPFS, dumps
 tools/                    rebuild models/ner, fetch the benchmark pages
 bench/, test/             benchmark and tests
 vendor/                   pdf.js, onnxruntime-web, hyparquet-writer, tokenizers.js

@@ -8,8 +8,8 @@ import { Insights } from "./insights.js";
 import { InsightsView } from "./insights-ui.js";
 import { Store } from "./store.js";
 import { compilePattern, literalize } from "./regex.js";
-import { searchAll } from "./search.js";
-import { GpuSearch, CAP } from "./gpu-search.js";
+import { searchAll, CAP } from "./search.js";
+import { GpuSearch } from "./gpu-search.js";
 import { compileFuzzy, fuzzyAll } from "./fuzzy.js";
 import { pageRuns, lineRangeRects } from "./highlight.js";
 import { Semantic } from "./semantic.js";
@@ -83,15 +83,7 @@ function scheduleSearch() {
   }
   searching = true;
   lastSearchT = performance.now();
-  runSearch().catch((e) => { console.error(e); setStatus(String(e).slice(0, 140)); searching = false; });
-}
-
-function syncGpuDocs() {
-  const nDocs = store.docs.length;
-  if (store.dirty || gpu.nDocs !== nDocs) {
-    gpu.setDocs(store.cells.subarray(0, store.cellUsed), store.docLen.subarray(0, nDocs));
-    store.dirty = false;
-  }
+  runSearch().catch((e) => { console.error(e); setStatus(String(e).slice(0, 140)); searching = false; if (searchQueued) { searchQueued = false; scheduleSearch(); } });
 }
 
 function gpuFailed(e) {
@@ -102,16 +94,16 @@ function gpuFailed(e) {
 async function runRegex(src, flags) {
   const p = currentPattern(src, flags);
   if (p.error) return { error: p.error };
-  const cells = () => [store.cells.subarray(0, store.cellUsed), store.docLen.subarray(0, store.docs.length)];
   let res;
   if (gpu) {
     try {
       if (gpu.tab !== p.tables) gpu.setPattern(p.tables);
-      syncGpuDocs();
+      store.dirty = false;
+      await gpu.sync(store.docs, store.epoch);
       res = await gpu.run();
     } catch (e) { gpuFailed(e); }
   }
-  if (!res) { res = searchAll(p.tables, ...cells()); store.dirty = false; }
+  if (!res) { store.dirty = false; res = searchAll(p.tables, store.docs); }
   const order = [];
   res.forEach((s, d) => { if (s) order.push(d); });
   return { res, order, note: p.usedLiteral ? "literal" : "" };
@@ -122,12 +114,9 @@ async function runFuzzy(src) {
   if (f.error) return { error: f.error };
   let res;
   if (gpu) {
-    try { syncGpuDocs(); res = await gpu.runFuzzy(f); } catch (e) { console.warn("gpu fuzzy failed, using js", e); }
+    try { store.dirty = false; await gpu.sync(store.docs, store.epoch); res = await gpu.runFuzzy(f); } catch (e) { if (gpu.fuzzyPipeline) gpuFailed(e); }
   }
-  if (!res) {
-    res = fuzzyAll(f, store.cells.subarray(0, store.cellUsed), store.docLen.subarray(0, store.docs.length), CAP);
-    store.dirty = false;
-  }
+  if (!res) { store.dirty = false; res = fuzzyAll(f, store.docs); }
   // rank: fewest edits first, then document order
   const best = new Map();
   res.forEach((s, d) => { if (s) best.set(d, Math.min(...s.map((x) => x[2]))); });
@@ -168,10 +157,11 @@ async function runSearch() {
     searching = false;
     return;
   }
-  const t0 = performance.now();
+  const t0 = performance.now(), { epoch } = store;
   const r = mode === "fuzzy" ? await runFuzzy(src)
     : mode === "semantic" ? await runSemantic(src)
     : await runRegex(src, flags);
+  if (epoch !== store.epoch) { searching = searchQueued = false; scheduleSearch(); return; }   // a file was deleted meanwhile: results point at old lines
   if (r.error) {
     els.qstatus.textContent = r.error;
     searching = false;
@@ -759,7 +749,7 @@ async function droppedFiles(dt) {
 
 /** Pick up documents that were cut short by a reload or crash. */
 async function resumeUnfinished() {
-  for (const f of [...store.files.values()].filter((f) => f.status === "parsing")) {
+  for (const f of [...store.files.values()].filter((f) => f.status === "parsing" && !processing.has(f.id))) {   // not ones dropped while OCR was starting
     const file = await sourceFile(f.id);
     if (!file) { store.updateFile(f.id, { status: "error", note: "interrupted — add the file again" }); continue; }
     const skip = new Set([...store.pageLines.keys()].filter((k) => k.startsWith(f.id + ":")).map((k) => +k.slice(k.lastIndexOf(":") + 1)));
