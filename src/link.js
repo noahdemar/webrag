@@ -40,22 +40,45 @@ export function analyse(text, label) {
   };
 }
 
-/** Damerau–Levenshtein, giving up once it passes `max`. */
+// Names come back on every relink (each new page triggers one), so what is worked
+// out about a name is kept: label -> text -> analyse()
+const known = new Map(); let nKnown = 0;
+function form(text, label) {
+  let m = known.get(label); if (!m) known.set(label, (m = new Map()));
+  let f = m.get(text);
+  if (!f) {
+    if (++nKnown > 300000) { known.clear(); known.set(label, (m = new Map())); nKnown = 1; }
+    m.set(text, (f = analyse(text, label)));
+  }
+  return f;
+}
+
+let rows = [0, 1, 2].map(() => new Uint16Array(128));
+/** Damerau–Levenshtein, giving up once it passes `max`. Only cells within `max`
+ *  of the diagonal can matter, so only those are filled in. */
 export function editDistance(a, b, max = 3) {
   if (a === b) return 0;
-  if (Math.abs(a.length - b.length) > max) return max + 1;
-  let p2 = null, p = Array.from({ length: b.length + 1 }, (_, i) => i);
-  for (let i = 1; i <= a.length; i++) {
-    const c = [i]; let lo = i;
-    for (let j = 1; j <= b.length; j++) {
-      let v = Math.min(p[j] + 1, c[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, p2[j - 2] + 1);
-      c.push(v); lo = Math.min(lo, v);
+  const n = a.length, m = b.length, over = max + 1;
+  if (Math.abs(n - m) > max) return over;
+  if (m + 2 > rows[0].length) rows = rows.map(() => new Uint16Array(2 * m + 2));
+  let [p2, p, c] = rows;
+  for (let j = 0; j <= m; j++) p[j] = j;
+  for (let i = 1; i <= n; i++) {
+    const from = Math.max(1, i - max), to = Math.min(m, i + max), x = a.charCodeAt(i - 1), px = i > 1 ? a.charCodeAt(i - 2) : -1;
+    c[from - 1] = from === 1 ? i : over; let lo = c[from - 1];
+    if (i + max <= m) p[i + max] = Math.min(p[i + max], over);        // just outside the last row's band
+    for (let j = from; j <= to; j++) {
+      const y = b.charCodeAt(j - 1);
+      let v = p[j - 1] + (x === y ? 0 : 1);
+      if (j < i + max && p[j] + 1 < v) v = p[j] + 1;
+      if (c[j - 1] + 1 < v) v = c[j - 1] + 1;
+      if (px === y && j > 1 && x === b.charCodeAt(j - 2) && p2[j - 2] + 1 < v) v = p2[j - 2] + 1;
+      c[j] = v; if (v < lo) lo = v;
     }
-    if (lo > max) return max + 1;
-    p2 = p; p = c;
+    if (lo > max) return over;
+    [p2, p, c] = [p, c, p2];
   }
-  return p[b.length];
+  return Math.min(p[m], over);
 }
 
 /** Same name with a typo? Every word must itself be a near match, so a long
@@ -103,29 +126,28 @@ class Union {
  *  share the label most of them got ("AdaGrad" product 22x, person 18x). People
  *  really do share names with places and firms (Washington, Ford): a close vote
  *  between those is left alone. */
-function oneSense(mentions, form) {
+const NAMESAKE = new Set(["location", "organization"]);
+function oneSense(mentions, forms) {
   // only names that got more than one label anywhere need a vote
-  const seen = new Map(), votes = new Map(), at = (m) => m.doc + "\u0000" + form(m.text, m.label).key;
-  for (const m of mentions) if (!m.value) {
-    const k = form(m.text, m.label).key, l = seen.get(k);
-    if (l === undefined) seen.set(k, m.label); else if (l !== m.label) seen.set(k, null);
-  }
-  const split = (m) => !m.value && seen.get(form(m.text, m.label).key) === null;
-  for (const m of mentions) if (split(m)) {
-    const k = at(m), v = votes.get(k) || votes.set(k, {}).get(k);
+  const seen = new Map(), split = new Set(), votes = new Map();
+  for (const f of new Set(forms)) if (f) { const l = seen.get(f.key); if (l === undefined) seen.set(f.key, f.label); else if (l !== f.label) split.add(f.key); }
+  if (!split.size) return;
+  const at = (i) => mentions[i].doc + "\u0000" + forms[i].key, voting = [];
+  forms.forEach((f, i) => { if (f && split.has(f.key)) voting.push(i); });
+  for (const i of voting) {
+    const k = at(i), m = mentions[i], v = votes.get(k) || votes.set(k, {}).get(k);
     v[m.label] = (v[m.label] || 0) + (m.score ?? 1);
   }
-  const NAMESAKE = new Set(["location", "organization"]);
-  return mentions.map((m) => {
-    if (!split(m)) return m.label;
-    const v = votes.get(at(m));
+  for (const i of voting) {
+    const m = mentions[i], v = votes.get(at(i));
     let top = m.label;
     for (const l in v) if (v[l] > v[top]) top = l;
     const pair = (m.label === "person" && NAMESAKE.has(top)) || (top === "person" && NAMESAKE.has(m.label));
-    return pair && v[m.label] > 0.5 * v[top] ? m.label : top;
-  });
+    if (top !== m.label && !(pair && v[m.label] > 0.5 * v[top])) forms[i] = form(m.text, top);
+  }
 }
 
+const byName = new Intl.Collator().compare;
 const LINKABLE = (l) => l !== "email" && l !== "url" && l !== "phone";
 
 /**
@@ -134,9 +156,8 @@ const LINKABLE = (l) => l !== "email" && l !== "url" && l !== "phone";
  *    most-mentioned first
  */
 export function linkEntities(mentions) {
-  const forms = new Map();
-  const form = (text, label) => { const k = label + "\u0000" + text; return forms.get(k) || forms.set(k, analyse(text, label)).get(k); };
-  const labels = oneSense(mentions, form);
+  const forms = mentions.map((m) => (m.value ? null : form(m.text, m.label)));
+  oneSense(mentions, forms);
   // 1. collapse to distinct surface forms
   const types = [], byForm = new Map(), typed = new Map();
   mentions.forEach((m, i) => {
@@ -147,14 +168,14 @@ export function linkEntities(mentions) {
       t.m.push(i);
       return;
     }
-    const label = labels[i], k = label + "\u0000" + m.text;
-    let t = byForm.get(k);
+    const f = forms[i];
+    let t = byForm.get(f);
     if (!t) {
-      t = { ...form(m.text, label), docs: new Set(), m: [], w: 0 };
-      if (!t.key) return;
-      byForm.set(k, t); types.push(t);
+      if (!f.key) return;
+      byForm.set(f, (t = { ...f, form: f, docs: new Set(), m: [], w: 0 })); types.push(t);
     }
-    t.docs.add(m.doc); t.m.push(i); t.w += m.score ?? 1;
+    if (t.last !== m.doc) t.docs.add((t.last = m.doc));
+    t.m.push(i); t.w += m.score ?? 1;
   });
 
   // 2. one label per spelling: a stray "Hasbro/person" follows the majority
@@ -162,6 +183,7 @@ export function linkEntities(mentions) {
   for (const t of types) (byKey.get(t.key) || byKey.set(t.key, []).get(t.key)).push(t);
   for (const ts of byKey.values()) {
     const w = {};
+    if (ts.length < 2) continue;
     for (const t of ts) w[t.label] = (w[t.label] || 0) + t.w;
     const [top, ...rest] = Object.entries(w).sort((a, b) => b[1] - a[1]);
     for (const [l, v] of rest) if (v <= 0.5 * top[1]) for (const t of ts) if (t.label === l) t.label = top[0];
@@ -187,13 +209,14 @@ export function linkEntities(mentions) {
 
   // 5. typos and OCR slips. Candidates share a deletion signature or OCR key, so
   //    this stays near-linear instead of comparing every pair.
-  const sig = new Map();
+  const sigs = new Map();                                // label -> signature -> types
   types.forEach((t, i) => {
     if (t.key.length < 5 || t.key.length > 60 || !LINKABLE(t.label)) return;
-    const ks = new Set([t.ocr, t.key.slice(0, 5), t.key.slice(-5), t.key.slice(0, 2) + t.key.slice(-3), t.key[0] + t.key.slice(2, 6)]);
-    for (const k of ks) { const K = t.label + "|" + k; (sig.get(K) || sig.set(K, []).get(K)).push(i); }
+    const sig = sigs.get(t.label) || sigs.set(t.label, new Map()).get(t.label);
+    t.form.sigs ||= [...new Set([t.ocr, t.key.slice(0, 5), t.key.slice(-5), t.key.slice(0, 2) + t.key.slice(-3), t.key[0] + t.key.slice(2, 6)])];
+    for (const k of t.form.sigs) { const c = sig.get(k); if (c) c.push(i); else sig.set(k, [i]); }
   });
-  for (const c of sig.values()) {
+  for (const sig of sigs.values()) for (const c of sig.values()) {
     if (c.length < 2) continue;
     const roots = [...new Map(c.map((i) => [types[i].key, i])).values()];
     if (roots.length > 400) continue;                    // useless bucket ("unive…")
@@ -250,7 +273,7 @@ export function linkEntities(mentions) {
   for (const ids of clusters.values()) {
     const forms = ids.map((i) => ({ i, t: types[i], n: types[i].m.length }));
     const name = pickName(forms);
-    const best = analyse(name, forms[0].t.label);
+    const best = form(name, forms[0].t.label);
     const ms = ids.flatMap((i) => types[i].m).sort((a, b) => a - b);
     out.push({
       label: forms[0].t.label, name, count: ms.length, docs: new Set(ms.map((i) => mentions[i].doc)).size, mentions: ms,
@@ -266,7 +289,7 @@ export function linkEntities(mentions) {
       aliases: [...forms].filter(([f]) => f !== t.value).map(([text, count]) => ({ text, count, why: "same value" })),
     });
   }
-  out.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  out.sort((a, b) => b.count - a.count || byName(a.name, b.name));
   out.forEach((c, id) => (c.id = id));
   return out;
 }

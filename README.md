@@ -39,7 +39,9 @@ Measured on an M1 Max in Chromium with WebGPU, OCR forced on every page, on held
 
 These are medians of three alternating runs over 104 pages while the machine was also doing other work. The checks are a port of the benchmark's own rules, except that maths is a looser text match, so don't compare the percentage with the public leaderboard. By category, on 181 held-out pages: headers and footers 92%, tables 72%, multi-column order 72%, tiny print 70%, old scans (mostly handwriting) 16%, old maths 10%.
 
-Expect about 6 GB of GPU memory with eight workers and 4 GB with four. Entity recognition shares the GPU, at about 12,000 words/s in bursts and 7,000 sustained. Without WebGPU everything still runs on the CPU, several times slower.
+The text recogniser has since been rewritten as WebGPU shaders. In alternating runs on a busier machine that took the same pages from 7.1 to 9.2 pages/s (medians), with the same checks passed.
+
+Expect about 6 GB of GPU memory with eight workers and 4 GB with four. Entity recognition, also written as shaders, shares the GPU and reads about 15,000 words/s of real pages (5,300 with onnxruntime in the same runs). Linking 200,000 mentions takes about 0.1 s. Without WebGPU everything still runs on the CPU, several times slower.
 
 To reproduce: `python3 tools/get_hard_pdfs.py` (262 MB), then open `/bench/bench.html` and follow the page.
 
@@ -60,10 +62,12 @@ src/pdf-extract.js        pdf.js text layer -> runs -> lines; page rendering
 src/pool.js               page scheduler: many documents, many workers
 src/page.worker.js        one page end to end: read or render, OCR, analyse
 src/ocr.js, image.js      OCR + reading-order pipeline (onnxruntime-web)
+src/rec-gpu.js            the text recogniser written directly for WebGPU
+src/onnx-weights.js       reads weights out of .onnx files for the *-gpu.js models
 src/analyse.js            lines -> passages (passages.js), typed values
                           (patterns.js), rules and formulas (dense.js)
 src/ner.js, ner.worker.js entity model: input building, decoding, inference
-src/lstm-gpu.js           WebGPU LSTM, which onnxruntime-web lacks
+src/ner-gpu.js            the entity model written directly for WebGPU
 src/link.js, recall.js    entity linking; second look for names already found
 src/insights.js, insights-ui.js   the Insights tab
 src/regex.js, search.js   regex -> NFA tables; JS matcher

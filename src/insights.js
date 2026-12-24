@@ -19,7 +19,7 @@ export class Insights extends EventTarget {
     try { const l = JSON.parse(localStorage.getItem("ls-labels") || "null"); if (Array.isArray(l) && l.length) this.labels = l; } catch { /* no storage */ }
     this.state = "idle"; this.error = null; this.eps = null;
     this.words = 0; this.ms = 0;
-    this.clusters = []; this.mentions = [];
+    this.clusters = []; this.mentions = []; this.ofPage = new WeakMap();
     this.names = new NameBook();   // names found so far, to catch mentions the model missed
     this.seen = new Map();         // chunk text -> spans; boilerplate repeats
   }
@@ -110,14 +110,18 @@ export class Insights extends EventTarget {
     this.emit();
   }
 
-  /** Relinking costs a few hundred ms at 200k mentions, so back off as it grows. */
+  /** Relinking costs about 100 ms at 200k mentions, so back off as it grows. */
   scheduleLink() {
     if (this.linkTimer) return;
     this.linkTimer = setTimeout(() => { this.linkTimer = null; this.relink(); }, Math.max(400, 10 * (this.linkMs || 0)));
   }
   relink() {
     const t = performance.now(), ms = [];
-    for (const r of this.pages.values()) for (const e of r.ents) ms.push({ text: e.text.replace(/\s+/g, " "), label: e.label, value: e.value, score: e.score, doc: r.fileId, page: r.page, ranges: e.ranges });
+    for (const r of this.pages.values()) {
+      let own = this.ofPage.get(r.ents);                   // a page's list is replaced, never edited
+      if (!own) this.ofPage.set(r.ents, (own = r.ents.map((e) => ({ text: e.text.replace(/\s+/g, " "), label: e.label, value: e.value, score: e.score, doc: r.fileId, page: r.page, ranges: e.ranges }))));
+      for (const m of own) ms.push(m);
+    }
     this.mentions = ms;
     this.clusters = linkEntities(ms);
     this.linkMs = performance.now() - t;

@@ -7,11 +7,12 @@ every batch back to the CPU half way through. This splits the model into
 
     encoder.onnx   tokens -> word and label vectors   (word positions come in as
                                                         indices; JS knows them)
-    lstm           wx.onnx + lstm.bin for the WebGPU shader in src/lstm-gpu.js,
-                   lstm.onnx for the CPU
+    lstm           wx.onnx + lstm.bin for WebGPU, lstm.onnx for the CPU
     head.onnx      vectors -> logits
 
 and stores weights as int8, one scale per row, expanded to float while loading.
+On WebGPU, src/ner-gpu.js reads the weights out of these files and does not use
+onnxruntime at all; the graphs themselves run only on the CPU.
 Checks the result against the original graph before writing anything.
 
     pip install onnx onnxslim onnxruntime numpy

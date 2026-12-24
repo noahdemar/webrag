@@ -1,5 +1,7 @@
 // Port of indra_ocr/pipeline.py + det_post.py + rec_preproc.py (worker side).
-// Input is a grayscale Uint8Array page; ONNX sessions come from onnxruntime-web.
+// Input is a grayscale Uint8Array page; ONNX sessions come from onnxruntime-web,
+// and on WebGPU the recogniser is our own (rec-gpu.js).
+import { GpuRecogniser } from "./rec-gpu.js";
 import {
   resizeGray, resizeBilinear, resizeArea, estimateSkew, rot90cw,
   unrotateBox, deskew, median, halve,
@@ -311,6 +313,34 @@ export class OcrEngine {
 
     lap("script");
     for (const { sess, vocab, sel, asChars } of groups) {
+      const read = (j, seq, pm, stride) => {
+        const keep = [];
+        for (let t2 = 0; t2 < seq.length; t2++)
+          if (seq[t2] !== 0 && (t2 === 0 || seq[t2] !== seq[t2 - 1])) keep.push(t2);
+        const [x0, y0, , y1] = [boxes[5 * j], boxes[5 * j + 1], 0, boxes[5 * j + 3]];
+        const hh = Math.max(1, y1 - y0);
+        const x1 = boxes[5 * j + 2];
+        const ix0 = Math.floor(x0 - PAD_X * hh);
+        const cw = Math.ceil(x1 + PAD_X * hh) - ix0;
+        const f = cw / crops[j].w;
+        const xs = keep.map((t2) => ix0 + (t2 + 0.5) * stride * f);
+        const ids = keep.map((t2) => seq[t2]);
+        const toks = asChars
+          ? ids.map((id, i2) => [vocab[id - 1], xs[i2]])
+          : ids.map((id, i2) => [id, xs[i2]]);
+        const conf = keep.length ? keep.reduce((s, t2) => s + pm[t2], 0) / keep.length : 0;
+        const text = conf >= MIN_CONF
+          ? this.decodeIds(ids, vocab)
+          : "";
+        out[j] = { text, conf, toks: conf >= MIN_CONF ? toks : [] };
+      };
+      if (sess instanceof GpuRecogniser) {
+        const res = await sess.run(sel.map((j) => crops[j]));
+        lap("infer"); P.batches++;
+        res.forEach(({ ids, conf }, k) => read(sel[k], ids, conf, 4));
+        lap("decode");
+        continue;
+      }
       const ws = sel.map((j) => crops[j].w);
       for (const part of this.gpu ? gpuBatches(ws) : widthBatches(ws, batch)) {
         const idx = part.map((i) => sel[i]);
@@ -329,29 +359,8 @@ export class OcrEngine {
         const T = best.dims[1];
         const stride = Wm / Math.max(T, 1);
         for (let k = 0; k < idx.length; k++) {
-          const j = idx[k];
           const len = Number(lens.data[k]);
-          const seq = Array.from(best.data.slice(k * T, k * T + len), Number);
-          const pm = pmax.data.slice(k * T, k * T + len);
-          const keep = [];
-          for (let t2 = 0; t2 < seq.length; t2++)
-            if (seq[t2] !== 0 && (t2 === 0 || seq[t2] !== seq[t2 - 1])) keep.push(t2);
-          const [x0, y0, , y1] = [boxes[5 * j], boxes[5 * j + 1], 0, boxes[5 * j + 3]];
-          const hh = Math.max(1, y1 - y0);
-          const x1 = boxes[5 * j + 2];
-          const ix0 = Math.floor(x0 - PAD_X * hh);
-          const cw = Math.ceil(x1 + PAD_X * hh) - ix0;
-          const f = cw / crops[j].w;
-          const xs = keep.map((t2) => ix0 + (t2 + 0.5) * stride * f);
-          const ids = keep.map((t2) => seq[t2]);
-          const toks = asChars
-            ? ids.map((id, i2) => [vocab[id - 1], xs[i2]])
-            : ids.map((id, i2) => [id, xs[i2]]);
-          const conf = keep.length ? keep.reduce((s, t2) => s + pm[t2], 0) / keep.length : 0;
-          const text = conf >= MIN_CONF
-            ? this.decodeIds(ids, vocab)
-            : "";
-          out[j] = { text, conf, toks: conf >= MIN_CONF ? toks : [] };
+          read(idx[k], Array.from(best.data.slice(k * T, k * T + len), Number), pmax.data.slice(k * T, k * T + len), stride);
         }
         lap("decode");
       }

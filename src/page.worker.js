@@ -9,6 +9,7 @@
 //   {cmd:'close', docId}
 import * as ort from "../vendor/ort/ort.webgpu.min.mjs";
 import { OcrEngine } from "./ocr.js";
+import { GpuRecogniser } from "./rec-gpu.js";
 import { rgbaToGray } from "./image.js";
 import { analysePage, compact } from "./analyse.js";
 import { openPdf, blobSource, pageTextRuns, textLayerOk, runsToLines, renderGray } from "./pdf-extract.js";
@@ -33,8 +34,15 @@ async function init({ base, webgpu = false, threads = 1, assets }) {
   // inside an asyncify'd wasm call, and re-entering the module while it is
   // suspended corrupts its heap ("memory access out of bounds" in _malloc).
   // The reading-order net is tiny and its shape changes every page: CPU wins.
-  const open = async (key, blob) => ort.InferenceSession.create(new Uint8Array(await blob.arrayBuffer()),
-    { executionProviders: key === "order" ? ["wasm"] : eps, graphOptimizationLevel: "all" });
+  // Recognisers run on our own GPU code when they can (rec-gpu.js), and need a
+  // device, which exists once the first session (det) does.
+  const open = async (key, blob) => {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (key.startsWith("rec") && eps[0] === "webgpu") {
+      try { return await GpuRecogniser.open(await ort.env.webgpu.device, bytes); } catch (e) { console.warn("own GPU recogniser unavailable, using onnxruntime", e); }
+    }
+    return ort.InferenceSession.create(bytes, { executionProviders: key === "order" ? ["wasm"] : eps, graphOptimizationLevel: "all" });
+  };
   const s = {};
   for (const key of ["det", "rec", "order", "orient", "script"]) s[key] = await open(key, assets[key]);
   engine = new OcrEngine(ort, s, meta);

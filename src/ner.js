@@ -37,18 +37,16 @@ export function encodeRow(wt, text, labels) {
 }
 
 /** Same, but positions rather than masks: where each label and word starts. */
-const starts = (r) => {
+export const starts = (r) => {
   const w = [], l = [];
   r.ids.forEach((id, j) => { if (r.mask[j]) w.push(j); else if (id === ENT && w.length === 0) l.push(j); });
   return { w, l };
 };
 
-/** Pad rows into int64 tensors. Lengths are rounded up so WebGPU sees few
- *  distinct shapes (each new one costs some set-up). Word and label positions
- *  index the batch as one long token list. */
-export function collate(rows, step = 1) {
-  const up = (n) => Math.ceil(n / step) * step, n = rows.length;
-  const L = up(Math.max(...rows.map((r) => r.ids.length))), W = up(Math.max(...rows.map((r) => r.words.length)));
+/** Pad rows into int64 tensors for onnxruntime. Word and label positions index
+ *  the batch as one long token list. */
+export function collate(rows) {
+  const n = rows.length, L = Math.max(...rows.map((r) => r.ids.length)), W = Math.max(...rows.map((r) => r.words.length));
   const at = rows.map(starts), C = at[0].l.length;
   const ids = new BigInt64Array(n * L).fill(BigInt(PAD)), att = new BigInt64Array(n * L);
   const wi = new BigInt64Array(n * W), li = new BigInt64Array(n * C);

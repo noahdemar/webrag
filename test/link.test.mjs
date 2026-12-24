@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { linkEntities } from "../src/link.js";
+import { linkEntities, editDistance } from "../src/link.js";
 
 const ms = (label, ...items) => items.map((x) => (typeof x === "string" ? { text: x, label, doc: "a" } : { text: x[0], label, doc: x[1] }));
 const groups = (m) => linkEntities(m).map((c) => [c.name, ...c.aliases.map((a) => a.text)].sort());
@@ -70,6 +70,23 @@ test("a close vote inside one document still gives one label", () => {
   // ...but namesakes, and different documents, keep their own
   assert.equal(linkEntities([...rep(L, "Washington", 5), ...rep(P, "Washington", 4)]).length, 2);
   assert.equal(linkEntities([...rep("product", "Mercury", 4), ...rep(L, "Mercury", 4, "b")]).length, 2);
+});
+test("edit distance matches the textbook version up to its limit", () => {
+  const plain = (a, b) => {
+    const d = Array.from({ length: a.length + 1 }, (_, i) => Array.from({ length: b.length + 1 }, (_, j) => i || j));
+    for (let i = 0; i <= a.length; i++) d[i][0] = i;
+    for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+    return d[a.length][b.length];
+  };
+  let s = 5; const r = (n) => (s = (s * 1103515245 + 12345) % 2147483648) % n, w = () => Array.from({ length: r(9) }, () => "abc"[r(3)]).join("");
+  for (let k = 0; k < 20000; k++) { const a = w(), b = w(), max = 1 + r(3); assert.equal(editDistance(a, b, max), Math.min(plain(a, b), max + 1), `${a} ${b} ${max}`); }
+});
+test("linking again gives the same answer", () => {
+  const m = [...ms(O, "Hasbro", "Hasbro, Inc.", "Hasbr0"), ...ms(P, "Hasbro", "Mr. Whitman", "Geoffrey Whitman")], first = JSON.stringify(linkEntities(m));
+  linkEntities(ms(L, "Hasbro", "Whitman")); assert.equal(JSON.stringify(linkEntities(m)), first);
 });
 test("scales: 200k mentions, 40k distinct names", () => {
   const syl = "ka lo mi ren tas vor bel dun fri gar hol jin kel lum nor pex qui ros sta tur".split(" ");
