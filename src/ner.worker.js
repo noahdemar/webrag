@@ -7,8 +7,8 @@ import { GpuNer } from "./ner-gpu.js";
 import { WordTokenizer, encodeRow, collate, decodeSpans } from "./ner.js";
 
 const CACHE = "webrag-ner-v2";
-const MAX_CELLS = 6144;        // tokens per batch
-let net = null, wt = null, base = "", threads = 0, busy = Promise.resolve();
+const CELLS = { gpu: 12288, cpu: 6144 };        // tokens per batch
+let net = null, wt = null, base = "", threads = 0, ready = Promise.resolve();
 
 async function cached(url) {
   const store = await caches.open(CACHE).catch(() => null);
@@ -45,7 +45,7 @@ async function init(o) {
 async function openGpu(options) {
   const [encoder, head, wx, lstm] = await Promise.all(["encoder.onnx", "head.onnx", "wx.onnx", "lstm.bin"].map(bytes));
   const g = await GpuNer.open({ encoder, head, wx, lstm }, options);
-  return { name: "webgpu", device: g.device, forward: async (rows, C) => (await g.run(rows, C)).map((data, i) => [data, [1, rows[i].words.length, C, 3]]) };
+  return { name: "webgpu", device: g.device, cells: CELLS.gpu, forward: async (rows, C) => (await g.run(rows, C)).map((data, i) => [data, [1, rows[i].words.length, C, 3]]) };
 }
 
 /** The same model through onnxruntime, in three parts (tools/build_ner.py). */
@@ -58,7 +58,7 @@ async function openCpu() {
   const open = async (f) => ort.InferenceSession.create(await bytes(f), { graphOptimizationLevel: "all", extra: { session: { disable_quant_qdq: "1" } }, executionProviders: ["wasm"] });
   const encoder = await open("encoder.onnx"), lstm = await open("lstm.onnx"), head = await open("head.onnx");
   return {
-    name: "wasm",
+    name: "wasm", cells: CELLS.cpu,
     async forward(rows) {
       const c = collate(rows), { n, L, W, C } = c, T = (d, dims) => new ort.Tensor("int64", d, dims);
       const { words, labels } = await encoder.run({ input_ids: T(c.ids, [n, L]), attention_mask: T(c.att, [n, L]), word_idx: T(c.wi, [n, W]), label_idx: T(c.li, [n, C]) });
@@ -69,43 +69,59 @@ async function openCpu() {
   };
 }
 
-const prof = { tokenize: 0, model: 0, decode: 0, batches: 0 };
-async function run(texts, labels, threshold) {
-  for (const k in prof) prof[k] = 0;
-  const t = performance.now();
-  const rows = texts.map((t) => encodeRow(wt, t, labels));
-  prof.tokenize = performance.now() - t;
-  const spans = new Array(rows.length).fill(null).map(() => []);
-  // longest first; similar lengths share a batch, so no sequence waits long for another
-  const order = rows.map((_, i) => i).filter((i) => rows[i].words.length).sort((a, b) => rows[b].ids.length - rows[a].ids.length);
-  for (let i = 0; i < order.length;) {
-    const idx = order.slice(i, i + Math.max(1, Math.floor(MAX_CELLS / rows[order[i]].ids.length))); i += idx.length;
-    const part = idx.map((k) => rows[k]), t0 = performance.now();
-    const o = await net.forward(part, labels.length), t1 = performance.now();
-    o.forEach(([data, dims], k) => (spans[idx[k]] = decodeSpans(data, dims, [part[k]], labels, threshold)[0]));
-    prof.model += t1 - t0; prof.decode += performance.now() - t1; prof.batches++;
+// Passages of all requests wait here together, and a batch is made whenever the model is
+// free: longest first, so similar lengths share a batch and no passage waits long for
+// another. Full batches matter: the LSTM costs about the same for 5 passages as for 30.
+let waiting = [], busy = false;
+
+async function pump() {
+  if (busy) return;                                          // neither model can be re-entered
+  busy = true;
+  while (waiting.length) {
+    const labels = waiting[0].labels, same = waiting.filter((p) => p.labels.join("|") === labels.join("|")).sort((a, b) => b.row.ids.length - a.row.ids.length);
+    const part = []; let cells = 0;
+    for (const p of same) { cells += p.row.ids.length; if (part.length && cells > net.cells) break; part.push(p); }
+    const taken = new Set(part); waiting = waiting.filter((p) => !taken.has(p));
+    try {
+      const o = await net.forward(part.map((p) => p.row), labels.length);
+      o.forEach(([data, dims], k) => part[k].res(decodeSpans(data, dims, [part[k].row], labels, part[k].threshold)[0]));
+    } catch (e) { part.forEach((p) => p.rej(e)); }
   }
-  return spans;
+  busy = false;
 }
 
+async function run(texts, labels, threshold) {
+  const spans = texts.map((t) => {
+    const row = encodeRow(wt, t, labels);
+    return row.words.length ? new Promise((res, rej) => waiting.push({ row, labels, threshold, res, rej })) : [];
+  });
+  pump();
+  // wait for all of them even if one fails, so a retry never overlaps what it replaces
+  const got = await Promise.allSettled(spans), bad = got.find((r) => r.status === "rejected");
+  if (bad) throw bad.reason;
+  return got.map((r) => r.value);
+}
+
+let moving = null;             // the switch to the CPU, once
 const COMMANDS = {
   init,
   ner: async ({ texts, labels, threshold = 0.5 }) => {
-    const t0 = performance.now(); let spans;
+    const t0 = performance.now(), used = net; let spans;
     try { spans = await run(texts, labels, threshold); } catch (e) {
-      if (!net.device) throw e;                              // the GPU went away or ran out of memory
-      console.warn("entity model: GPU run failed, using the CPU", e);
-      net.device.destroy(); net = await openCpu(); spans = await run(texts, labels, threshold);
+      if (!used.device) throw e;                             // the GPU went away or ran out of memory
+      moving ||= (async () => { console.warn("entity model: GPU run failed, using the CPU", e); used.device.destroy(); net = await openCpu(); })();
+      await moving; spans = await run(texts, labels, threshold);
     }
-    return { spans, ms: performance.now() - t0, prof: { ...prof } };
+    return { spans, ms: performance.now() - t0 };
   },
   encode: async ({ text, labels }) => encodeRow(wt, text, labels),   // used by tests
 };
 
 self.onmessage = ({ data: d }) => {
-  // one request at a time: a session can't be re-entered while it is running
-  busy = busy.then(async () => {
+  // requests may overlap (see pump), but none starts before the model is ready
+  const go = async () => {
     try { self.postMessage({ id: d.id, ok: true, ...(await COMMANDS[d.cmd](d)) }); }
     catch (e) { self.postMessage({ id: d.id, ok: false, error: String((e && e.stack) || e) }); }
-  });
+  };
+  if (d.cmd === "init") ready = go(); else ready.then(go);
 };

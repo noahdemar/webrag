@@ -17,7 +17,7 @@ const n = (x, one, many = one + "s") => `${x.toLocaleString()} ${x === 1 ? one :
 const PAGE = 60;
 const DENSE_TYPES = [
   ["obligation", "Must"], ["prohibition", "Must not"], ["permission", "May"], ["condition", "Condition"],
-  ["limit", "Limit"], ["definition", "Definition"], ["formula", "Formula"], ["table", "Table"], ["fact", "Dense fact"],
+  ["limit", "Limit"], ["definition", "Definition"], ["formula", "Formula"], ["table", "Table"], ["fact", "Dense fact"], ["linked", "Connected"],
 ];
 const TYPE_NAME = Object.fromEntries(DENSE_TYPES);
 
@@ -147,11 +147,13 @@ export class InsightsView {
       if (q && !d.text.toLowerCase().includes(q)) continue;
       const t = typeOf(d);
       counts.set(t, (counts.get(t) || 0) + 1);
-      if (!this.filter || this.filter === t) all.push(d);
+      if (d.kind === "rule" || d.kind === "formula") { d.links = this.insights.linksOf(d); d.linked = d.links.needs.length + d.links.usedBy.length; }
+      if (d.linked) counts.set("linked", (counts.get("linked") || 0) + 1);
+      if (!this.filter || this.filter === t || (this.filter === "linked" && d.linked)) all.push(d);
     }
     this.drawChips(new Map(DENSE_TYPES.map(([k]) => [k, counts.get(k)]).filter(([, c]) => c)), (k) => TYPE_NAME[k]);
     // rules and formulas first; plain dense facts only after them
-    all.sort((a, b) => (a.kind === "fact") - (b.kind === "fact") || b.score - a.score || b.density - a.density);
+    all.sort((a, b) => (this.filter === "linked" ? b.linked - a.linked : 0) || (a.kind === "fact") - (b.kind === "fact") || b.score - a.score || b.density - a.density);
     this.crops.disconnect();
     this.list.replaceChildren(...all.slice(0, this.shown).map((d) => this.denseRow(d, typeOf(d))),
       ...[this.more(all.length) || (!all.length && h("div", { class: "nores" }, "No matches"))].filter(Boolean));
@@ -160,15 +162,36 @@ export class InsightsView {
   denseRow(d, type) {
     const facts = [d.kind === "rule" && d.type !== "definition" && d.subject && ["Who or what", d.subject], d.type === "definition" && ["Term", d.subject],
       d.condition && ["Condition", d.condition], d.limits?.length && ["Values", d.limits.join(", ")]].filter(Boolean);
-    const row = h("button", { class: "dense", onclick: () => this.openMarks(new Map([[`${d.fileId}:${d.page}`, d.ranges]]), `${d.fileId}:${d.page}`) },
+    if (d.where?.length) facts.push(["Where", d.where.map(([s, m]) => `${s}: ${m}`).join("; ")]);
+    const main = h("button", { class: "dense-open", onclick: () => this.openItems([d]) },
       h("span", { class: "dense-top" }, h("span", { class: `tag t-${type}` }, TYPE_NAME[type] || type), h("span", { class: "where" }, `${this.fileName(d.fileId)} · p${d.page + 1}`),
         h("span", { class: "why" }, d.why.join(" · "))),
       // formulas show the page itself: line OCR can garble stacked maths
       d.kind === "formula" && h("canvas", { class: "crop", "aria-label": "Formula as printed" }),
       h("span", { class: d.kind === "formula" ? "dense-text formula" : "dense-text" }, d.text.length > 600 ? d.text.slice(0, 600) + "…" : d.text),
       facts.length > 0 && h("span", { class: "facts" }, facts.map(([k, v]) => h("span", {}, h("b", {}, k), v))));
+    const row = h("div", { class: "dense" }, main, d.linked > 0 && this.linkRows(d));
     if (d.kind === "formula") { row.crop = row.querySelector("canvas"); row.crop.item = d; this.crops.observe(row); }
     return row;
+  }
+
+  /** Show items on the page, starting at the first. */
+  openItems(list) {
+    const marks = new Map(), at = (x) => `${x.fileId}:${x.page}`;
+    for (const x of list) { if (!marks.has(at(x))) marks.set(at(x), []); marks.get(at(x)).push(...x.ranges); }
+    this.openMarks(marks, at(list[0]));
+  }
+
+  /** "Relies on" and "Used by": every link says how, and opens the text it points to. */
+  linkRows(d) {
+    const cut = (t) => (t.length > 90 ? t.slice(0, 88).trimEnd() + "…" : t), MOST = 6;
+    const link = (how, via, to, note) => h(to.length ? "button" : "span", { class: "link", ...(to.length ? { title: to.slice(0, 5).map((x) => x.text).join("\n"), onclick: () => this.openItems(to) } : {}) },
+      h("i", {}, how), via && h("b", {}, via), h("span", {}, note ?? cut(to[0].text) + (to.length > 1 ? ` +${to.length - 1} more` : "")));
+    const needs = d.links.needs.map((e) => (e.to.length ? link(e.how, e.via, e.to)
+      : e.missing ? link(e.how, e.via, [], "not found in this document") : link(e.how, e.via, [{ ...e.at, fileId: d.fileId, text: e.at.title }])));
+    const used = d.links.usedBy.map((e) => link(e.how === "carries on from" ? "carried on by" : e.how, null, [e.from]));
+    const group = (name, list) => list.length > 0 && h("div", { class: "links" }, h("span", { class: "links-name" }, name), h("div", {}, list.slice(0, MOST), list.length > MOST && h("span", { class: "muted" }, `and ${list.length - MOST} more`)));
+    return [group("Relies on", needs), group("Used by", used)];
   }
 
   queueCrop(cv) { this.cropping = (this.cropping || Promise.resolve()).then(() => cv.isConnected && this.crop(cv)).catch((e) => { console.warn("formula preview failed", e); cv.remove(); }); }
@@ -198,7 +221,10 @@ export class InsightsView {
     const data = {
       created: new Date().toISOString(), labels: I.labels,
       entities: I.clusters.map((c) => ({ name: c.name, type: c.label, count: c.count, documents: c.docs, aliases: c.aliases, mentions: c.mentions.map((i) => ({ text: I.mentions[i].text, ...at(I.mentions[i]), confidence: I.mentions[i].score })) })),
-      highlights: [...I.dense()].map(({ fileId, page, ranges, ...d }) => ({ ...at({ fileId, page }), ...d })),
+      highlights: [...I.dense()].map(({ fileId, page, i, ranges, follows, ...d }) => {
+        const id = (x) => `${this.fileName(x.fileId)}#p${x.page + 1}.${x.i + 1}`, { needs } = I.linksOf({ fileId, page, i });
+        return { id: id({ fileId, page, i }), ...at({ fileId, page }), ...d, ...(needs.length ? { relies_on: needs.map((e) => ({ how: e.how, via: e.via, to: e.to.map(id), ...(e.missing ? { not_found: true } : {}) })) } : {}) };
+      }),
     };
     this.download(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }), `insights-${this.stamp()}.json`);
   }

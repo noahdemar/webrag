@@ -1,7 +1,7 @@
 // pdf.js helpers, usable on the main thread and inside workers: text-layer extraction -> line boxes (auto mode
 // fast path) and page rendering -> grayscale for the OCR worker.
 import * as pdfjs from "../vendor/pdfjs/pdf.min.mjs";
-import { median } from "./image.js";
+import { median, rgbaToGray } from "./image.js";
 
 pdfjs.GlobalWorkerOptions.workerSrc =
   new URL("../vendor/pdfjs/pdf.worker.min.mjs", import.meta.url).href;
@@ -202,12 +202,6 @@ export async function renderGray(page, scale, canvas, ctx) {
   ctx.fillStyle = "#fff";
   ctx.fillRect(0, 0, w, h);
   await page.render({ canvasContext: ctx, viewport, background: "#ffffff" }).promise;
-  const img = ctx.getImageData(0, 0, w, h);
-  const rgba = img.data;
-  const n = w * h;
-  const gray = new Uint8Array(n);
-  for (let i = 0, j = 0; i < n; i++, j += 4) {
-    gray[i] = (77 * rgba[j] + 150 * rgba[j + 1] + 29 * rgba[j + 2]) >> 8;
-  }
+  const gray = rgbaToGray(ctx.getImageData(0, 0, w, h).data, w, h);
   return { gray, w, h };
 }

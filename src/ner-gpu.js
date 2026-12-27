@@ -20,10 +20,13 @@ const d4 = D / 4, hd4 = HD / 4, f4 = FF / 4, r4 = REP / 4, h4 = HID / 4, H4 = HH
 const range = (n) => [...Array(n).keys()];
 const ARGS = "@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) me: u32";
 
+/** How many passages the LSTM walks at once: two where a workgroup has the memory. Four is
+ *  faster only in batches of 40 or more (nerSteps() in bench/ner-compare.js). */
+const lstmStreams = (half, limit) => [2, 1].find((n) => n === 1 || n * (half ? 8 * (h4 + HID) + 16 * h4 : 16 * (2 * h4 + HID)) + 256 <= limit);
 /** Shader source for one numeric format. */
-function kernels(half) {
+function kernels(half, STREAMS) {
   const V = half ? "vec4h" : "vec4f", M = half ? "mat4x4h" : "mat4x4f", C4 = half ? 2 : 1, WG = 48, rows = range(TILE), cols = range(C4);
-  const each = (f) => rows.map(f).join("\n");
+  const each = (f) => rows.map(f).join("\n"), streams = (f) => range(STREAMS).map(f).join(" ");
   const bind = (...list) => (half ? "enable f16;\n" : "") + list.map(([name, type, rw], i) => `@group(0) @binding(${i}) var<storage, ${rw ? "read_write" : "read"}> ${name}: array<${type}>;`).join("\n") + `
 struct Seq { tok: u32, ntok: u32, word: u32, nword: u32 };`;
   /** a{row}_{j} = init + input(row, k) · W for output group g; K = inputs / 4;
@@ -173,27 +176,35 @@ fn gelu(x: vec4f) -> vec4f {
     ${store((r, c, a) => `o[(t0 + ${r}u) * ${O}u + ${c}] = ${V}(${a});`)}
   }
 }`])),
-    // One workgroup walks one passage in one direction, sharing the work of each
-    // step. Input is already x·W + b, so this is the recurrent half: gates =
-    // wx[t] + R·h, ONNX gate order i, o, f, c.
+    // One workgroup walks a few passages of similar length in one direction, sharing the
+    // work of each step. Input is already x·W + b, so this is the recurrent half:
+    // gates = wx[t] + R·h, ONNX gate order i, o, f, c. A core spends its time streaming
+    // R from memory, so every read of it serves them all.
     lstm: bind(["wx", V], ["R", M], ["seqs", "Seq"], ["o", V, 1]) + `
-var<workgroup> h: array<${V}, ${h4}>; var<workgroup> c: array<vec4f, ${h4}>; var<workgroup> gate: array<vec4f, ${HID}>; var<workgroup> len: u32;
+var<workgroup> h: array<array<${V}, ${h4}>, ${STREAMS}>; var<workgroup> c: array<array<vec4f, ${h4}>, ${STREAMS}>; var<workgroup> gate: array<array<${V}, ${HID}>, ${STREAMS}>; var<workgroup> len: u32;
 @compute @workgroup_size(192) fn main(${ARGS}) {
-  let s = seqs[wg.x]; let d = wg.y; if (me == 0u) { len = s.nword; } let n = workgroupUniformLoad(&len);
+  let d = wg.y; ${streams((p) => `let s${p} = seqs[wg.x * ${STREAMS}u + ${p}u];`)}
+  if (me == 0u) { len = ${range(STREAMS).map((p) => `s${p}.nword`).reduce((a, b) => `max(${a}, ${b})`)}; } let n = workgroupUniformLoad(&len);
   for (var step = 0u; step < n; step++) {
-    let row = (s.word + select(step, n - 1u - step, d == 1u)) * 2u + d;
+    // a passage that has ended goes on computing, but stores nothing
+    ${streams((p) => `let on${p} = step < s${p}.nword; let row${p} = (s${p}.word + select(0u, select(step, s${p}.nword - 1u - step, d == 1u), on${p})) * 2u + d;`)}
     for (var g = me; g < ${HID / C4}u; g += 192u) {
-      ${cols.map((j) => `var a${j} = ${V}(0.0);`).join(" ")}
-      for (var k = 0u; k < ${h4}u; k++) { let q = ((d * ${HID / C4}u + g) * ${h4}u + k) * ${C4}u; let v = h[k]; ${cols.map((j) => `a${j} += R[q + ${j}u] * v;`).join(" ")} }
-      ${cols.map((j) => `gate[g * ${C4}u + ${j}u] = vec4f(wx[row * ${HID}u + g * ${C4}u + ${j}u]) + vec4f(a${j});`).join(" ")}
+      ${streams((p) => cols.map((j) => `var a${p}_${j} = ${V}(0.0);`).join(" "))}
+      for (var k = 0u; k < ${h4}u; k++) {
+        let q = ((d * ${HID / C4}u + g) * ${h4}u + k) * ${C4}u; ${cols.map((j) => `let m${j} = R[q + ${j}u];`).join(" ")}
+        ${streams((p) => `let h${p} = h[${p}][k]; ${cols.map((j) => `a${p}_${j} += m${j} * h${p};`).join(" ")}`)}
+      }
+      ${cols.map((j) => `let at${j} = g * ${C4}u + ${j}u; ${streams((p) => `gate[${p}][at${j}] = ${V}(vec4f(wx[row${p} * ${HID}u + at${j}]) + vec4f(a${p}_${j}));`)}`).join(" ")}
     }
     workgroupBarrier();
-    if (me < ${h4}u) {
-      let i = 1.0 / (1.0 + exp(-gate[me])); let u = 1.0 / (1.0 + exp(-gate[${h4}u + me])); let f = 1.0 / (1.0 + exp(-gate[${2 * h4}u + me]));
+    let on = array<bool, ${STREAMS}>(${range(STREAMS).map((p) => "on" + p)}); let row = array<u32, ${STREAMS}>(${range(STREAMS).map((p) => "row" + p)});
+    for (var y = me; y < ${STREAMS * h4}u; y += 192u) {
+      let p = y / ${h4}u; let e = y % ${h4}u;
+      let i = 1.0 / (1.0 + exp(-vec4f(gate[p][e]))); let u = 1.0 / (1.0 + exp(-vec4f(gate[p][${h4}u + e]))); let f = 1.0 / (1.0 + exp(-vec4f(gate[p][${2 * h4}u + e])));
       // Metal's tanh returns NaN for large inputs
-      let cc = f * c[me] + i * tanh(clamp(gate[${3 * h4}u + me], vec4f(-20.0), vec4f(20.0)));
+      let cc = f * c[p][e] + i * tanh(clamp(vec4f(gate[p][${3 * h4}u + e]), vec4f(-20.0), vec4f(20.0)));
       let hh = ${V}(u * tanh(clamp(cc, vec4f(-20.0), vec4f(20.0))));
-      c[me] = cc; h[me] = hh; o[row * ${h4}u + me] = hh;
+      c[p][e] = cc; h[p][e] = hh; if (on[p]) { o[row[p] * ${h4}u + e] = hh; }
     }
     workgroupBarrier();
   }
@@ -234,17 +245,17 @@ function toHalf(a) {
 
 export class GpuNer {
   /** files: {encoder, head, wx, lstm} as Uint8Array (lstm is lstm.bin). */
-  static async open(files, { full = false, features = [] } = {}) {
+  static async open(files, { full = false, features = [], streams = 0 } = {}) {
     const a = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
     if (!a) throw new Error("no WebGPU adapter");
     const half = !full && a.features.has("shader-f16"), requiredLimits = {};
     for (const k of ["maxComputeWorkgroupStorageSize", "maxStorageBufferBindingSize", "maxBufferSize"]) requiredLimits[k] = a.limits[k];
     const device = await a.requestDevice({ requiredFeatures: [...(half ? ["shader-f16"] : []), ...features], requiredLimits });
-    return checked(device, () => new GpuNer(device, files, half));
+    return checked(device, () => new GpuNer(device, files, half, streams));
   }
 
-  constructor(device, files, half) {
-    this.device = device; this.half = half; this.cap = {}; this.buf = {};
+  constructor(device, files, half, streams) {
+    this.device = device; this.half = half; this.streams = streams || lstmStreams(half, device.limits.maxComputeWorkgroupStorageSize); this.cap = {}; this.buf = {};
     const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, C4 = half ? 2 : 1;
     const put = (data) => { const b = device.createBuffer({ size: Math.ceil(data.byteLength / 4) * 4, usage: S, mappedAtCreation: true }); new Uint8Array(b.getMappedRange()).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)); b.unmap(); return b; };
     const num = (d) => put(half ? toHalf(d) : d), enc = readOnnx(files.encoder), head = readOnnx(files.head), wx = readOnnx(files.wx);
@@ -284,7 +295,7 @@ export class GpuNer {
     const b3 = head.nodes.get("logits").inputs.map((n) => head.tensors.get(n)?.data).find(Boolean);
     const turnBy = enc.tensors.get(enc.nodes.get(L + "0/attn/rotary_emb/MatMul_output_0").inputs[0]).data;
     const freqs = range(HD / 8).map((i) => `vec4f(${[...turnBy.subarray(i * 4, i * 4 + 4)].join(", ")})`).join(", ");
-    this.pipes = Object.fromEntries(Object.entries(kernels(half)).map(([k, code]) => [k, device.createComputePipeline({ layout: "auto", compute: { module: device.createShaderModule({ code: code.replace("BIAS3", [...b3].join(", ")).replace("FREQS", freqs) }), entryPoint: "main" } })]));
+    this.pipes = Object.fromEntries(Object.entries(kernels(half, this.streams)).map(([k, code]) => [k, device.createComputePipeline({ layout: "auto", compute: { module: device.createShaderModule({ code: code.replace("BIAS3", [...b3].join(", ")).replace("FREQS", freqs) }), entryPoint: "main" } })]));
   }
 
   /** Buffers and bind groups for at least this many of each. */
@@ -319,9 +330,9 @@ export class GpuNer {
     pass.end();
   }
 
-  /** rows: encodeRow() results, all with the same labels. -> per row Float32Array [words, labels, 3]. */
+  /** rows: encodeRow() results, all with the same labels. -> per row Float32Array [words, labels, 3]. One batch at a time. */
   async run(rows, nLabels) {
-    const up = (n) => Math.ceil(n / TILE) * TILE, n = rows.length, seqs = new Uint32Array(n * 4); let tok = 0, word = 0;
+    const up = (n) => Math.ceil(n / TILE) * TILE, n = rows.length, seqs = new Uint32Array(Math.ceil(n / this.streams) * this.streams * 4); let tok = 0, word = 0;
     rows.forEach((r, i) => { seqs.set([tok, r.ids.length, word, r.words.length], i * 4); tok += up(r.ids.length); word += up(r.words.length); });
     const ids = new Uint32Array(tok), tokTiles = new Uint32Array(tok / TILE), wordTiles = new Uint32Array(word / TILE), wordAt = new Uint32Array(word), labelAt = new Uint32Array(up(n * nLabels));
     rows.forEach((r, i) => {
@@ -333,7 +344,7 @@ export class GpuNer {
     if (Object.entries(need).some(([k, v]) => !(v <= this.cap[k]))) await checked(this.device, () => this.reserve(need));
     const { device, buf } = this, q = device.queue;
     for (const [k, v] of Object.entries({ ids, seqs, tokTiles, wordTiles, wordAt, labelAt })) q.writeBuffer(buf[k], 0, v);
-    const count = { tok: [tok / TILE], heads: [tok / TILE, HEADS], word: [word / TILE], label: [labelAt.length / TILE], seq: [n, 2], pairs: [word / TILE, nLabels] };
+    const count = { tok: [tok / TILE], heads: [tok / TILE, HEADS], word: [word / TILE], label: [labelAt.length / TILE], seq: [Math.ceil(n / this.streams), 2], pairs: [word / TILE, nLabels] };
     const enc = device.createCommandEncoder();
     this.encode(enc, count);
     enc.copyBufferToBuffer(buf.out, 0, buf.read, 0, need.out * 4);

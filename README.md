@@ -9,6 +9,7 @@ Private, in-browser reading and search for PDFs and scanned images. Drop in file
 - **Entities.** A compact [GLiNER](https://github.com/urchade/GLiNER) model (48 MB, in `models/ner/`) finds people, organizations, places, products and laws. The labels are plain words, so you can ask for "drug, court case, chemical" instead. Dates, money, percentages, durations and contact details come from patterns and are normalised.
 - **Entity linking.** `Toys "R" Us, Inc.`, `ToysRUs` and `Toys are Us` become one entity across all documents. Links come from legal forms, sound-alike letters, acronyms, short forms, typos and OCR slips, and each alias says why it was linked. It is cautious: Windows 11 and Windows 12 stay apart.
 - **Rules, formulas and dense facts.** Obligations, prohibitions, permissions, conditions, limits, definitions and formulas are pulled out with their subject and values. Formulas are shown as a crop of the page, because line OCR can garble stacked maths.
+- **How rules connect.** Each rule and formula shows what it relies on and what relies on it: citations ("subject to Section 4.2", "using Eq. 3"), defined terms, formula variables, calculated values and sentences that carry on from the one before. References to sections that aren't in the document are pointed out. The JSON export has the same links.
 - **Exact / regex search on WebGPU.** A table-driven NFA kernel runs one GPU thread per line. It mirrors a JS implementation that's used when WebGPU isn't available. Lines are stored in blocks, so the library can grow past the GPU's limit for one buffer.
 - **Fuzzy search on WebGPU.** Bit-parallel approximate matching (Wu–Manber bitap, up to 3 edits) with an anchored backward pass to recover where each match starts. It ignores case, spaces and hyphens, so `important` finds the OCR-split `im portant` and `villagisation` finds `Villagization`. About 5–15 ms over 18.7k lines, against 70–370 ms for the JS fallback.
 - **Semantic search (opt-in, under Advanced).** Off by default. Nothing is shown, downloaded or run until you switch it on. [EmbeddingGemma-300M](https://huggingface.co/google/embeddinggemma-300m) (q4 ONNX) runs on WebGPU via onnxruntime-web. Pages are split into passages of about 80 words, embedded at 256 dimensions (Matryoshka truncation) and kept in IndexedDB. The model (≈200 MB) downloads once from Hugging Face the first time you turn semantic search on, and is then cached by the browser.
@@ -39,9 +40,9 @@ Measured on an M1 Max in Chromium with WebGPU, OCR forced on every page, on held
 
 These are medians of three alternating runs over 104 pages while the machine was also doing other work. The checks are a port of the benchmark's own rules, except that maths is a looser text match, so don't compare the percentage with the public leaderboard. By category, on 181 held-out pages: headers and footers 92%, tables 72%, multi-column order 72%, tiny print 70%, old scans (mostly handwriting) 16%, old maths 10%.
 
-The text recogniser has since been rewritten as WebGPU shaders. In alternating runs on a busier machine that took the same pages from 7.1 to 9.2 pages/s (medians), with the same checks passed.
+The text recogniser has since been rewritten as WebGPU shaders. In alternating runs on a busier machine that took the same pages from 7.1 to 9.2 pages/s (medians), with the same checks passed. Moving the CPU's pixel loops (grey conversion, shrinking, skew) to WebAssembly SIMD made it another 1.2 to 1.4 times faster, with identical output.
 
-Expect about 6 GB of GPU memory with eight workers and 4 GB with four. Entity recognition, also written as shaders, shares the GPU and reads about 15,000 words/s of real pages (5,300 with onnxruntime in the same runs). Linking 200,000 mentions takes about 0.1 s. Without WebGPU everything still runs on the CPU, several times slower.
+Expect about 6 GB of GPU memory with eight workers and 4 GB with four. Entity recognition, also written as shaders, shares the GPU and reads about 20,000 words/s of real pages on a busy machine and 28,000 on a quiet one. Linking 200,000 mentions takes about 0.1 s. Without WebGPU everything still runs on the CPU, several times slower.
 
 To reproduce: `python3 tools/get_hard_pdfs.py` (262 MB), then open `/bench/bench.html` and follow the page.
 
@@ -66,6 +67,8 @@ src/rec-gpu.js            the text recogniser written directly for WebGPU
 src/onnx-weights.js       reads weights out of .onnx files for the *-gpu.js models
 src/analyse.js            lines -> passages (passages.js), typed values
                           (patterns.js), rules and formulas (dense.js)
+src/depend.js             which rules and formulas rely on which
+src/pixels.c, pixels.js   pixel loops in WebAssembly (build: tools/build_pixels.sh)
 src/ner.js, ner.worker.js entity model: input building, decoding, inference
 src/ner-gpu.js            the entity model written directly for WebGPU
 src/link.js, recall.js    entity linking; second look for names already found

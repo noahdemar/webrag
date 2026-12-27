@@ -34,7 +34,7 @@ export function pageToInput(gray, w, h, longSide) {
   const x = new Float32Array(ph * pw);
   for (let y = 0; y < nh; y++) {
     const srow = y * nw, drow = y * pw;
-    for (let xx = 0; xx < nw; xx++) x[drow + xx] = 1 - small[srow + xx] / 255;
+    for (let xx = 0; xx < nw; xx++) x[drow + xx] = INK[small[srow + xx]];
   }
   return { x, scale, ph, pw };
 }
@@ -225,7 +225,7 @@ export function orientInput(gray, w, h, side = ORIENT_SIDE) {
   const x = new Float32Array(side * side);
   for (let y = 0; y < nh; y++) {
     const srow = y * nw, drow = y * side;
-    for (let i = 0; i < nw; i++) x[drow + i] = 1 - small[srow + i] / 255;
+    for (let i = 0; i < nw; i++) x[drow + i] = INK[small[srow + i]];
   }
   return x;
 }

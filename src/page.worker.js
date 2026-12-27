@@ -16,6 +16,7 @@ import { openPdf, blobSource, pageTextRuns, textLayerOk, runsToLines, renderGray
 
 export const DPI = 200;
 const MAX_SIDE = 4400;        // oversized scans/plans: more pixels cost time, not accuracy
+const SMALL = 1 << 22;        // PDFs up to this size are read whole: a file.slice() blocks for several ms
 const MAX_OPEN = 2;           // PDFs kept open per worker
 
 let engine = null, eps = ["wasm"];
@@ -60,7 +61,7 @@ const isPdf = (f) => f.type === "application/pdf" || /\.pdf$/i.test(f.name || ""
 function pdfOf(docId, file) {
   let p = docs.get(docId);
   if (p) docs.delete(docId);
-  else p = openPdf(null, blobSource(file));
+  else p = file.size <= SMALL ? file.arrayBuffer().then((b) => openPdf(b)) : openPdf(null, blobSource(file));
   docs.set(docId, p);
   while (docs.size > MAX_OPEN) closeDoc(docs.keys().next().value);
   return p;

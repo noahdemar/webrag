@@ -1,9 +1,17 @@
 // Typed-array image ops mirroring the cv2 calls in indra_ocr.
 // Grayscale pages are Uint8Array (or Uint8ClampedArray) [h*w], row-major.
+// The hot loops also exist in WebAssembly with identical output (pixels.js); the
+// JavaScript here is the reference, and what runs where that is unavailable.
+import { pixels } from "./pixels.js";
+
+/** For tests and timings: false makes everything use the JavaScript loops. */
+let P = pixels;
+export const usePixels = (on) => { P = on ? pixels : null; };
 
 /** RGBA ImageData -> grayscale Uint8Array (ITU-R 601 luma, like pdfium grayscale). */
 export function rgbaToGray(rgba, w, h) {
-  const n = w * h;
+  const n = w * h, fast = P?.gray(rgba, n);
+  if (fast) return fast;
   const out = new Uint8Array(n);
   for (let i = 0, j = 0; i < n; i++, j += 4) {
     // canvas alpha is over transparent black; composite onto white paper first
@@ -18,6 +26,7 @@ export function rgbaToGray(rgba, w, h) {
 
 /** Bilinear resize of a gray plane to (nw, nh) — cv2.INTER_LINEAR. */
 export function resizeBilinear(gray, w, h, nw, nh) {
+  if (P) return P.bilinear(gray, w, h, nw, nh);
   const out = new Uint8Array(nw * nh);
   const sx = w / nw, sy = h / nh;
   for (let y = 0; y < nh; y++) {
@@ -57,6 +66,7 @@ function areaSpans(n, nn) {
  *  sum source rows into one accumulator row, then sum that along x. */
 export function resizeArea(gray, w, h, nw, nh, from = 0, stride = w) {
   // from/stride: shrink a w x h window of a larger plane without copying it out
+  if (P) return P.area(gray, w, h, nw, nh, from, stride);
   const out = new Uint8Array(nw * nh);
   const X = areaSpans(w, nw), Y = areaSpans(h, nh), k = X.inv * Y.inv;
   const acc = new Float32Array(w);
@@ -85,6 +95,7 @@ export function resizeArea(gray, w, h, nw, nh, from = 0, stride = w) {
 
 /** Exact 2x2 average: a cheap first step for models that see the page small. */
 export function halve(gray, w, h) {
+  if (P) return { data: P.halve(gray, w, h), w: w >> 1, h: h >> 1 };
   const hw = w >> 1, hh = h >> 1, out = new Uint8Array(hw * hh);
   for (let y = 0, o = 0; y < hh; y++) {
     let a = 2 * y * w, b = a + w;
@@ -194,7 +205,7 @@ export function estimateSkew(gray, w, h, side = 800) {
   }
   if (mean / (sw * sh) < 0.003) return 0.0;
   const prof = new Float64Array(sh + 2);
-  const sharpness = (a) => {
+  const sharpness = P ? P.sharpness(px, py, pv, n, sh) : (a) => {
     const rad = (a * Math.PI) / 180, cos = Math.cos(rad), sin = Math.sin(rad), oy = sh / 2;
     prof.fill(0);
     for (let i = 0; i < n; i++) {

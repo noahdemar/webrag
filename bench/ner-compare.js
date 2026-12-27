@@ -12,11 +12,11 @@ export async function texts(n = 120, words = 180) {
   for (let i = 0; out.length < n && i < all.length; i += 7) try { const pdf = await openPdf(null, blobSource(await (await fetch("_hard/olmocr/pdfs/" + all[i].pdf.split("/").map(encodeURIComponent).join("/"))).blob())), pg = await pdf.getPage(1); const w = (await pg.getTextContent()).items.map((x) => x.str).join(" ").split(/\s+/).filter(Boolean); for (let k = 0; k + 40 < w.length; k += words) out.push(w.slice(k, k + words).join(" ")); } catch {}
   return out.slice(0, n);
 }
-window.nerCompare = async ({ n = 60, reps = 3, ref = true, full = false, trace = false } = {}) => {
+window.nerCompare = async ({ n = 60, reps = 3, ref = true, full = false, trace = false, streams = 0 } = {}) => {
   const get = (f) => fetch("../models/ner/" + f), bytes = async (f) => new Uint8Array(await (await get(f)).arrayBuffer());
   const wt = new WordTokenizer(new Tokenizer(await (await get("tokenizer.json")).json(), await (await get("tokenizer_config.json")).json()));
   const [encoder, head, wx, lstm] = await Promise.all(["encoder.onnx", "head.onnx", "wx.onnx", "lstm.bin"].map(bytes));
-  let t = performance.now(); const net = await GpuNer.open({ encoder, head, wx, lstm }, { full, features: trace ? ["timestamp-query"] : [] }), load = performance.now() - t;
+  let t = performance.now(); const net = await GpuNer.open({ encoder, head, wx, lstm }, { full, streams, features: trace ? ["timestamp-query"] : [] }), load = performance.now() - t;
   const rows = (await texts(n)).map((x) => encodeRow(wt, x, LABELS)).sort((a, b) => b.ids.length - a.ids.length), batches = [];
   let sum = 1e9; for (const r of rows) { if (sum + r.ids.length + 8 > 6144) { batches.push([]); sum = 0; } batches.at(-1).push(r); sum += r.ids.length + 8; }
   await net.run(batches[0], LABELS.length);
@@ -42,4 +42,19 @@ window.nerCompare = async ({ n = 60, reps = 3, ref = true, full = false, trace =
     const f = (x) => decodeSpans(x, [1, c.W, c.C, 3], [r], LABELS, 0.5)[0].map((s) => s.start + "-" + s.end + s.label), A = f(a), B = f(b); spans += A.length; spanDiff += A.filter((x) => !B.includes(x)).length + B.filter((x) => !A.includes(x)).length;
   }
   return { ...out, checkedRows: done, cells, maxDiff: +max.toFixed(4), maxDiffNearThreshold: +near.toFixed(4), signFlips: flips, spans, spanDiff };
+};
+/** GPU time per kind of step for `rows` passages of real text, cut to `words` words each. */
+window.nerSteps = async ({ shapes = [[1, 200], [5, 200], [10, 200], [20, 200], [40, 200], [40, 100]], url = "../src/ner-gpu.js", reps = 7, streams = 0 } = {}) => {
+  const { GpuNer: G } = await import(new URL(url, location.href).href), get = (f) => fetch("../models/ner/" + f), bytes = async (f) => new Uint8Array(await (await get(f)).arrayBuffer());
+  const wt = new WordTokenizer(new Tokenizer(await (await get("tokenizer.json")).json(), await (await get("tokenizer_config.json")).json())), [encoder, head, wx, lstm] = await Promise.all(["encoder.onnx", "head.onnx", "wx.onnx", "lstm.bin"].map(bytes));
+  const net = await G.open({ encoder, head, wx, lstm }, { streams, features: ["timestamp-query"] }), dev = net.device, all = (await texts(80, 400)).filter((x) => x.split(/\s+/).length > 210), out = {};
+  const plain = net.encode; let qs, qb, qr, N;
+  net.encode = function (enc, count) { const steps = this.steps; N = steps.length; qs ||= dev.createQuerySet({ type: "timestamp", count: 2 * N }); qb ||= dev.createBuffer({ size: 16 * N, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }); qr ||= dev.createBuffer({ size: 16 * N, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }); this.kinds = steps.map((s) => s[0]);
+    steps.forEach(([p, g, c], i) => { const pass = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 } }); pass.setPipeline(this.pipes[p]); pass.setBindGroup(0, g); pass.dispatchWorkgroups(...count[c]); pass.end(); }); enc.resolveQuerySet(qs, 0, 2 * N, qb, 0); enc.copyBufferToBuffer(qb, 0, qr, 0, 16 * N); };
+  for (const [n, w] of shapes) {
+    const rows = Array.from({ length: n }, (_, i) => encodeRow(wt, all[i % all.length].split(/\s+/).slice(0, w).join(" "), LABELS)); let best = null;
+    for (let k = 0; k < reps; k++) { await net.run(rows, LABELS.length); await qr.mapAsync(1); const d = new BigInt64Array(qr.getMappedRange().slice(0)); qr.unmap(); const v = net.kinds.map((_, i) => Number(d[2 * i + 1] - d[2 * i]) / 1e6); best = best ? best.map((x, i) => Math.min(x, v[i])) : v; }
+    const by = {}; net.kinds.forEach((p, i) => (by[p] = (by[p] || 0) + best[i])); out[`${n}x${w}`] = { words: rows.reduce((s, r) => s + r.words.length, 0), longest: Math.max(...rows.map((r) => r.words.length)), sum: +best.reduce((a, b) => a + b).toFixed(1), ...Object.fromEntries(Object.entries(by).map(([k, v]) => [k, +v.toFixed(1)])) };
+  }
+  dev.destroy(); return out;
 };

@@ -3,6 +3,7 @@
 import { buildPassages, toLineRanges } from "./passages.js";
 import { findPatterns } from "./patterns.js";
 import { findDense } from "./dense.js";
+import { outline } from "./depend.js";
 
 /** Drop blank lines (keeping block line counts right) so line numbers here match
  *  the ones the store uses. blocks: [{label, n}] */
@@ -23,8 +24,9 @@ export function analysePage(lines, blocks) {
   const patterns = passages.flatMap((p, pi) => findPatterns(p.text).map((e) => ({
     label: e.label, value: e.value, score: 1, text: p.text.slice(e.start, e.end), passage: pi, start: e.start, end: e.end, ranges: toLineRanges(p, e.start, e.end),
   })));
-  const dense = findDense(passages).map(({ passage, start, end, ...d }) => ({ ...d, ranges: toLineRanges(passages[passage], start, end) }));
-  return { passages, patterns, dense };
+  const found = findDense(passages), place = ({ passage, start, end, ...d }) => ({ ...d, ranges: toLineRanges(passages[passage], start, end) });
+  const sections = outline(passages, found).map(place);
+  return { passages, patterns, dense: found.map(place), sections };
 }
 
 const words = (s) => s.split(/\s+/).length;

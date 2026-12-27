@@ -84,6 +84,20 @@ export function check(t, md, cache) {
   return t.type === "present" ? found : !found;
 }
 
+/** Two versions side by side (URLs of their pool.js), both warm, in short alternating
+ *  bursts, because a laptop's speed drifts by the minute. */
+export async function versus({ a: A, b: B = "../src/pool.js", limit = 52, rounds = 5, plan = {}, planA = plan, planB = plan } = {}) {
+  const xs = await load("held", null, limit), pools = [];
+  for (const [u, p] of [[A, planA], [B, planB]]) { const P = (await import(new URL(u, location.href).href)).PagePool, x = new P(p); await x.start(); await x.all; pools.push(x); }
+  const go = async (i, tag) => { const out = new Map(), t = performance.now(); await Promise.all(xs.map((x) => pools[i].add({ docId: x.pdf + tag, file: new File([blobs.get(x.pdf)], "p.pdf", { type: "application/pdf" }), force: "ocr", onPage: (_, r) => out.set(x.pdf, JSON.stringify([r.lines, r.blocks])) }))); return [xs.length / ((performance.now() - t) / 1000), out]; };
+  const first = [(await go(0, "w"))[1], (await go(1, "w"))[1]], pps = [[], []];
+  for (let k = 0; k < rounds; k++) for (const i of k % 2 ? [1, 0] : [0, 1]) pps[i].push(+(await go(i, "#" + k))[0].toFixed(1));
+  pools.forEach((p) => p.stop());
+  const gain = pps[1].map((v, i) => v / pps[0][i]).sort((x, y) => x - y);
+  return { a: pps[0], b: pps[1], gain: gain.map((g) => +g.toFixed(2)), median: +gain[gain.length >> 1].toFixed(2), pages: xs.length, different: xs.filter((x) => first[0].get(x.pdf) !== first[1].get(x.pdf)).length };
+}
+window.versus = versus;
+
 let index = null; const blobs = new Map();
 async function load(set, only, limit) {
   index ||= await (await fetch("_hard/olmocr/index.json")).json();
