@@ -76,7 +76,6 @@ main { max-width: 1248px; margin: 0 auto; padding: 0 24px 96px; }
 .hero { text-align: center; padding: 48px 0 28px; display: none; }
 body:not(.has-docs) .hero { display: block; animation: rise .4s ease both; }
 .hero h1 { margin: 0; font-size: clamp(28px, 5vw, 40px); font-weight: 700; letter-spacing: -.03em; line-height: 1.15; }
-.hero p { margin: 12px auto 0; max-width: 46ch; color: var(--muted); font-size: 16px; }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
 
 /* ---------- search bar ---------- */
