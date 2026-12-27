@@ -19,15 +19,17 @@
 
   <section id="view-search" class="view">
     <div class="hero">
-      <h1>Search inside your documents.</h1>
-      <p>Drop in PDFs, images or whole folders. Text, names, rules and formulas are pulled out right here in your browser. Nothing gets uploaded.</p>
+      <h1>Search your documents</h1>
+      <p>Everything stays in your browser.</p>
     </div>
+
+    <div id="setup" class="card hidden"></div>
 
     <div class="search-sticky">
       <div class="searchbar">
         <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
         <input id="q" type="text" spellcheck="false" autocomplete="off"
-               placeholder="Search with words or regex, e.g. invoice|receipt">
+               placeholder="Words or regex">
         <label class="toggle" id="ci-wrap" title="Case-insensitive">
           <input type="checkbox" id="opt-ci"><span>Aa</span>
         </label>
@@ -47,7 +49,7 @@
               <span class="switch" aria-hidden="true"></span>
               <span>
                 <span class="switch-title">Semantic search</span>
-                <span class="switch-sub">Find passages by meaning with an on-device model. Downloads ≈200 MB the first time you enable it.</span>
+                <span class="switch-sub">Finds passages by meaning. ≈200 MB download.</span>
               </span>
             </label>
           </div>
@@ -58,29 +60,26 @@
 
     <div id="sem-panel" class="card sem-panel hidden"></div>
 
-    <div id="mapwrap" class="card hidden">
-      <div class="map-head">
-        <span>Pages</span>
-        <span class="legend"><i class="lg-hit"></i>match <i class="lg-parsed"></i>parsed <i class="lg-pending"></i>pending</span>
-      </div>
-      <canvas id="map"></canvas>
-      <div id="maptip" class="hidden"></div>
-    </div>
+    <div id="queue"></div>
 
+    <div class="workspace">
+    <div class="docs-col">
     <div id="dropzone">
       <div class="dz-inner">
         <div class="dz-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M20 16v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3"/></svg>
         </div>
         <div>
-          <div class="dz-title">Drop PDFs, images or whole folders, or <u>browse</u> · <u data-folder>pick a folder</u></div>
-          <div class="dz-sub">Uses the text layer when it's good and falls back to on-device OCR when it isn't</div>
+          <div class="dz-title">Drop PDFs or images, or <u>browse</u> · <u data-folder>folder</u></div>
         </div>
       </div>
     </div>
 
-    <div id="queue"></div>
+    <div id="docs" class="card hidden"></div>
+    </div>
     <div id="results"></div>
+    </div>
+    <div id="maptip" class="hidden"></div>
   </section>
 
   <section id="view-insights" class="view hidden"></section>
@@ -89,7 +88,7 @@
     <div class="lib-head">
       <div>
         <h2>Library</h2>
-        <p class="muted" id="lib-usage">Documents persist in this browser (IndexedDB). Export a dump to keep a copy or move machines.</p>
+        <p class="muted" id="lib-usage"></p>
       </div>
       <div class="lib-actions">
         <button id="btn-parquet" class="btn">Export Parquet</button>
@@ -104,7 +103,7 @@
         <thead><tr><th>File</th><th class="num">Pages</th><th class="num">Lines</th><th>Mode</th><th>Added</th><th>Status</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
-      <div id="lib-empty" class="empty">No documents yet. Drop some files on the Search tab.</div>
+      <div id="lib-empty" class="empty">No documents yet</div>
     </div>
   </section>
 </main>

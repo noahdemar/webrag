@@ -112,8 +112,10 @@ export class PagePool {
   core() {
     return (this.files.core ||= (async () => {
       const all = Object.values(CORE).reduce((s, [, mb]) => s + mb * 1e6, 0); let got = 0;
-      const add = (n) => { got += n; this.onProgress?.(Math.min(1, got / all)); };
-      return Object.fromEntries(await Promise.all(Object.entries(CORE).map(async ([k, [path]]) => [k, await download(this.base + path, add)])));
+      const add = (n) => { got += n; this.onProgress?.(Math.min(0.99, got / all)); };
+      const files = Object.fromEntries(await Promise.all(Object.entries(CORE).map(async ([k, [path]]) => [k, await download(this.base + path, add)])));
+      this.onProgress?.(1);
+      return files;
     })().catch((e) => { this.files.core = null; throw e; }));
   }
   /** A model only some documents need. */

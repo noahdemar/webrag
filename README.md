@@ -64,6 +64,8 @@ src/pool.js               page scheduler: many documents, many workers
 src/page.worker.js        one page end to end: read or render, OCR, analyse
 src/ocr.js, image.js      OCR + reading-order pipeline (onnxruntime-web)
 src/rec-gpu.js            the text recogniser written directly for WebGPU
+src/setup.js              first-visit setup panel
+src/doc-grid.js           every document with its grid of pages
 src/onnx-weights.js       reads weights out of .onnx files for the *-gpu.js models
 src/analyse.js            lines -> passages (passages.js), typed values
                           (patterns.js), rules and formulas (dense.js)

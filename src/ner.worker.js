@@ -10,12 +10,21 @@ const CACHE = "webrag-ner-v2";
 const CELLS = { gpu: 12288, cpu: 6144 };        // tokens per batch
 let net = null, wt = null, base = "", threads = 0, ready = Promise.resolve();
 
+const TOTAL = 48.2e6;          // bytes of everything below, for the progress figure
+let loaded = 0, told = 0;
+function arrived(n) {
+  loaded += n;
+  const p = Math.min(0.99, loaded / TOTAL);
+  if (p - told >= 0.01) { told = p; self.postMessage({ progress: p }); }
+}
+
 async function cached(url) {
   const store = await caches.open(CACHE).catch(() => null);
   const hit = await store?.match(url);
   if (hit) return hit;
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`could not load ${url} (${r.status})`);
+  const got = await fetch(url);
+  if (!got.ok) throw new Error(`could not load ${url} (${got.status})`);
+  const r = new Response(got.body.pipeThrough(new TransformStream({ transform(part, out) { arrived(part.length); out.enqueue(part); } })), { headers: { "content-type": got.headers.get("content-type") || "" } });
   await store?.put(url, r.clone()).catch(() => {});
   return r;
 }
@@ -44,6 +53,7 @@ async function init(o) {
 
 async function openGpu(options) {
   const [encoder, head, wx, lstm] = await Promise.all(["encoder.onnx", "head.onnx", "wx.onnx", "lstm.bin"].map(bytes));
+  self.postMessage({ progress: 1 });
   const g = await GpuNer.open({ encoder, head, wx, lstm }, options);
   return { name: "webgpu", device: g.device, cells: CELLS.gpu, forward: async (rows, C) => (await g.run(rows, C)).map((data, i) => [data, [1, rows[i].words.length, C, 3]]) };
 }

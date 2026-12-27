@@ -40,7 +40,7 @@ export class InsightsView {
     this.labelBox = h("form", { class: "label-form hidden", onsubmit: (e) => { e.preventDefault(); this.applyLabels(); } });
     this.root.replaceChildren(
       h("div", { class: "lib-head" },
-        h("div", {}, h("h2", {}, "Insights"), h("p", { class: "muted" }, "Names, rules and formulas found across your documents. Everything here was computed on this device.")),
+        h("div", {}, h("h2", {}, "Insights")),
         h("div", { class: "lib-actions" },
           h("button", { class: "btn", onclick: () => this.toggleLabels() }, "What to find"),
           h("button", { class: "btn", onclick: () => this.export() }, "Export JSON"))),
@@ -61,7 +61,7 @@ export class InsightsView {
     this.labelBox.replaceChildren(
       h("label", { for: "ins-labels" }, "Kinds of names to look for"),
       this.labelInput,
-      h("p", {}, "Any words work, separated by commas: drug, court case, chemical. Changing this re-reads every document. Dates, money, percentages, durations and contact details are always found."),
+      h("p", {}, "Separate with commas. Changing this re-reads every document."),
       h("div", {}, h("button", { class: "btn primary", type: "submit" }, "Find these"),
         h("button", { class: "btn", type: "button", onclick: () => (this.labelInput.value = DEFAULT_LABELS.join(", ")) }, "Reset")));
     this.labelInput.focus();
@@ -80,10 +80,10 @@ export class InsightsView {
     this.tabs.querySelectorAll("button").forEach((b) => { b.classList.toggle("active", b.dataset.t === this.tab); b.setAttribute("aria-selected", b.dataset.t === this.tab); });
     const waiting = I.queue.length;
     this.status.textContent = I.state === "error" ? `The entity model could not load (${I.error}). Dates, money, rules and formulas still work.`
-      : I.state === "loading" || I.state === "idle" ? "Loading the entity model…"
+      : I.state === "loading" || I.state === "idle" ? (I.loaded > 0 && I.loaded < 1 ? `Downloading name finder… ${Math.floor(I.loaded * 100)}%` : "Starting name finder…")
       : I.draining ? `Finding names… ${waiting ? n(waiting, "page") + " waiting" : ""}` : "";
     if (!I.pages.size) {
-      this.chips.replaceChildren(); this.list.replaceChildren(h("div", { class: "empty card" }, "Nothing here yet. Drop some documents on the Search tab."));
+      this.chips.replaceChildren(); this.list.replaceChildren(h("div", { class: "empty card" }, "No documents yet"));
       return;
     }
     this.tab === "entities" ? this.renderEntities() : this.renderDense();

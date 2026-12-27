@@ -13,6 +13,8 @@ import { GpuSearch } from "./gpu-search.js";
 import { compileFuzzy, fuzzyAll } from "./fuzzy.js";
 import { pageRuns, lineRangeRects } from "./highlight.js";
 import { Semantic } from "./semantic.js";
+import { DocGrid } from "./doc-grid.js";
+import { Setup } from "./setup.js";
 
 const $ = (s) => document.querySelector(s);
 const els = {
@@ -21,7 +23,6 @@ const els = {
   advBtn: $("#adv-btn"), advPop: $("#adv-pop"), optSemantic: $("#opt-semantic"),
   queue: $("#queue"), results: $("#results"),
   dropzone: $("#dropzone"), fileInput: $("#file-input"),
-  mapwrap: $("#mapwrap"), map: $("#map"), maptip: $("#maptip"),
   libTable: $("#lib-table tbody"), libUsage: $("#lib-usage"),
   exportBtn: $("#btn-export"), parquetBtn: $("#btn-parquet"), importBtn: $("#btn-import"), clearBtn: $("#btn-clear"),
   importFile: $("#import-file"),
@@ -153,7 +154,8 @@ async function runSearch() {
     els.results.replaceChildren();
     els.qstatus.textContent = "";
     last = { res: null, order: [], scores: null };
-    pageHitMap.clear(); scheduleMapRender();
+    pageHitMap.clear(); fileHits = null; docGrid.schedule();
+    document.body.classList.remove("searching");
     searching = false;
     return;
   }
@@ -282,14 +284,16 @@ function renderResults(r) {
   }
   R.replaceChildren(frag);
 
-  // aggregate hits per page (map + viewer), in result order
-  pageHitMap.clear();
+  // aggregate hits per page and document (grid + viewer), in result order
+  document.body.classList.toggle("searching", !r.silent);
+  pageHitMap.clear(); fileHits = r.silent ? null : new Map();
   for (const d of order) {
-    const k = pageKey(store.docs[d]);
+    const k = pageKey(store.docs[d]), id = store.docs[d].fileId;
+    fileHits?.set(id, (fileHits.get(id) || 0) + last.res[d].length);
     const arr = pageHitMap.get(k);
     if (arr) { if (arr.length < 64) arr.push(d); } else pageHitMap.set(k, [d]);
   }
-  scheduleMapRender();
+  docGrid.schedule();
 }
 
 // ---------- semantic panel ----------
@@ -313,7 +317,7 @@ function renderSemPanel() {
   const parts = [head, body];
   if (s.state === "off" || s.state === "error") {
     head.textContent = "Search by meaning";
-    body.textContent = `Runs ${s.modelName} on this device. The model (${s.modelSize}) downloads once from Hugging Face and is cached; your documents never leave the browser.`;
+    body.textContent = `Downloads ${s.modelName} (${s.modelSize}) from Hugging Face once. Your documents stay in this browser.`;
     if (s.state === "error") {
       const e = document.createElement("div");
       e.className = "sem-err"; e.textContent = s.error;
@@ -501,120 +505,12 @@ els.vNext.onclick = () => stepViewer(1);
 els.vClose.onclick = closeViewer;
 els.viewer.addEventListener("click", (e) => { if (e.target === els.viewer || e.target === els.vBody) closeViewer(); });
 
-// ---------- page map (grid: the book, cell = page) ----------
+// ---------- documents and their pages ----------
 
 const pageHitMap = new Map();   // "fileId:page" -> [docIdx, ...] in result order
-let pageIndex = [];             // cell i -> {fileId, page, key}
-let pageIndexStale = true;
-let mapRaf = 0;
+let fileHits = null;            // fileId -> matches; null when nothing is searched for
 let nextHitPos = 0;             // for Enter = next match
-
-function rebuildPageIndex() {
-  pageIndex = [];
-  for (const f of store.files.values())
-    for (let p = 0; p < (f.pageCount || 0); p++)
-      pageIndex.push({ fileId: f.id, page: p, key: f.id + ":" + p });
-  pageIndexStale = false;
-}
-
-const CELL = 11, GAP = 3;
-let mapColors = null;
-function readMapColors() {
-  const cs = getComputedStyle(document.documentElement);
-  const v = (n) => cs.getPropertyValue(n).trim();
-  return { hit: v("--map-hit"), parsed: v("--map-parsed"), pending: v("--map-pending") };
-}
-
-function scheduleMapRender() {
-  if (mapRaf) return;
-  mapRaf = requestAnimationFrame(() => { mapRaf = 0; renderMap(); });
-}
-
-function renderMap() {
-  if (pageIndexStale) rebuildPageIndex();
-  const total = pageIndex.length;
-  const wrap = els.mapwrap, cv = els.map;
-  if (!total) { wrap.classList.add("hidden"); return; }
-  wrap.classList.remove("hidden");
-
-  const w = wrap.clientWidth - 32; // padding
-  const cols = Math.max(1, Math.floor(w / (CELL + GAP)));
-  const rows = Math.ceil(total / cols);
-  const dpr = devicePixelRatio || 1;
-  const W = cols * (CELL + GAP) - GAP, H = rows * (CELL + GAP) - GAP;
-  if (cv.width !== W * dpr || cv.height !== H * dpr) {
-    cv.width = W * dpr; cv.height = H * dpr;
-    cv.style.width = W + "px"; cv.style.height = H + "px";
-  }
-  const ctx = cv.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, W, H);
-  const parsed = store.pageLines;
-  const col = mapColors ||= readMapColors();
-  for (let i = 0; i < total; i++) {
-    const c = pageIndex[i];
-    const x = (i % cols) * (CELL + GAP), y = ((i / cols) | 0) * (CELL + GAP);
-    ctx.beginPath();
-    ctx.roundRect(x, y, CELL, CELL, 2.5);
-    if (pageHitMap.has(c.key)) ctx.fillStyle = col.hit;
-    else if (parsed.has(c.key)) ctx.fillStyle = col.parsed;
-    else ctx.fillStyle = col.pending;   // still parsing
-    ctx.fill();
-  }
-}
-
-function cellAt(ev) {
-  const r = els.map.getBoundingClientRect();
-  const cols = Math.max(1, Math.floor((r.width) / (CELL + GAP)));
-  const cx = Math.floor((ev.clientX - r.left) / (CELL + GAP));
-  const cy = Math.floor((ev.clientY - r.top) / (CELL + GAP));
-  // ignore gap pixels
-  if ((ev.clientX - r.left) % (CELL + GAP) > CELL || (ev.clientY - r.top) % (CELL + GAP) > CELL) return -1;
-  const i = cy * cols + cx;
-  return i >= 0 && i < pageIndex.length ? i : -1;
-}
-
-els.map.addEventListener("mousemove", (e) => {
-  const i = cellAt(e);
-  if (i < 0) { els.maptip.classList.add("hidden"); return; }
-  const c = pageIndex[i];
-  const f = store.files.get(c.fileId);
-  const hits = pageHitMap.get(c.key);
-  const tip = els.maptip;
-  tip.innerHTML = "";
-  const head = document.createElement("div");
-  head.className = "tip-head";
-  head.textContent = `${f ? f.name : "?"} — page ${c.page + 1}`;
-  tip.appendChild(head);
-  if (hits && hits.length) {
-    const doc = store.docs[hits[0]];
-    const line = document.createElement("div");
-    line.className = "tip-line";
-    line.textContent = doc.text.slice(0, 120);
-    tip.appendChild(line);
-    if (hits.length > 1) {
-      const more = document.createElement("div");
-      more.className = "tip-line";
-      more.textContent = `+${hits.length - 1} more line${hits.length > 2 ? "s" : ""}`;
-      tip.appendChild(more);
-    }
-  } else {
-    const s = document.createElement("div");
-    s.className = "tip-line";
-    s.textContent = store.pageLines.has(c.key) ? "no match" : "not parsed yet";
-    tip.appendChild(s);
-  }
-  tip.classList.remove("hidden");
-  tip.style.left = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 12) + "px";
-  tip.style.top = Math.min(e.clientY + 16, innerHeight - tip.offsetHeight - 12) + "px";
-});
-els.map.addEventListener("mouseleave", () => els.maptip.classList.add("hidden"));
-els.map.addEventListener("click", (e) => {
-  const i = cellAt(e);
-  if (i < 0) return;
-  els.maptip.classList.add("hidden");
-  openViewer(pageIndex[i].key);
-});
+const docGrid = new DocGrid($("#docs"), { store, tip: $("#maptip"), hits: pageHitMap, fileHits: () => fileHits, open: (key) => openViewer(key) });
 
 // Enter in the query box = open the next matching page
 els.q.addEventListener("keydown", (e) => {
@@ -623,8 +519,6 @@ els.q.addEventListener("keydown", (e) => {
   openViewer(keys[nextHitPos++ % keys.length]);
 });
 
-addEventListener("resize", () => { pageIndexStale = true; scheduleMapRender(); });
-
 // ---------- file processing ----------
 
 // Every document goes straight to the pool, which decides page by page what
@@ -632,7 +526,8 @@ addEventListener("resize", () => { pageIndexStale = true; scheduleMapRender(); }
 
 const DOC_FILE = /\.(pdf|png|jpe?g|webp|bmp|gif|avif)$/i;
 const isDoc = (f) => DOC_FILE.test(f.name) || f.type === "application/pdf" || f.type.startsWith("image/");
-const job = { docs: 0, docsDone: 0, pages: 0, pagesDone: 0, failed: 0, t0: 0, active: new Map(), raf: 0, hide: 0 };
+let starting = null;             // resolves when the first reader can take pages
+const job = { docs: 0, docsDone: 0, pages: 0, pagesDone: 0, failed: 0, t0: 0, raf: 0, hide: 0 };
 
 function drawJob() {
   if (job.raf) return;
@@ -644,27 +539,22 @@ function drawJob() {
     if (!box) {
       box = document.createElement("div");
       box.className = "qitem job";
-      box.innerHTML = `<div class="name"></div><div class="qmeta"></div><div class="bar"><i></i></div><div class="jobdocs"></div>`;
+      box.innerHTML = `<div class="name"></div><div class="qmeta"></div><div class="bar"><i></i></div>`;
       Q.replaceChildren(box);
     }
     const s = Math.max(0.5, (performance.now() - job.t0) / 1000), rate = job.pagesDone / s;
     const left = job.pages - job.pagesDone, over = job.docsDone === job.docs;
     box.querySelector(".name").textContent = over
       ? `Read ${job.pagesDone.toLocaleString()} page${job.pagesDone === 1 ? "" : "s"} from ${job.docs.toLocaleString()} document${job.docs === 1 ? "" : "s"} in ${s.toFixed(1)}s`
+      : starting ? `${job.docs.toLocaleString()} document${job.docs === 1 ? "" : "s"} waiting for setup`
       : `Reading ${(job.docs - job.docsDone).toLocaleString()} document${job.docs - job.docsDone === 1 ? "" : "s"}`;
-    box.querySelector(".qmeta").textContent = [
-      `${job.pagesDone.toLocaleString()}${over ? "" : ` of ${job.pages.toLocaleString()}`} pages`,
+    box.querySelector(".qmeta").textContent = starting && !over ? "" : [
+      over ? "" : `${job.pagesDone.toLocaleString()} of ${job.pages.toLocaleString()} pages`,
       job.pagesDone > 2 ? `${rate.toFixed(1)} pages/s` : "",
       !over && rate > 0 && left > 20 ? `about ${left / rate > 90 ? Math.round(left / rate / 60) + " min" : Math.ceil(left / rate) + "s"} left` : "",
       job.failed ? `${job.failed} failed` : "",
     ].filter(Boolean).join(" · ");
     box.querySelector(".bar i").style.width = `${job.pages ? (100 * job.pagesDone) / job.pages : 0}%`;
-    const rows = [...job.active.values()].filter((d) => d.pages > 1).slice(0, 4);
-    box.querySelector(".jobdocs").replaceChildren(...(over || job.docs < 2 ? [] : rows.map((d) => {
-      const el = document.createElement("div");
-      el.textContent = `${d.name} — ${d.done}/${d.pages}`;
-      return el;
-    })));
     clearTimeout(job.hide);
     if (over) job.hide = setTimeout(() => { Object.assign(job, { docs: 0, docsDone: 0, pages: 0, pagesDone: 0, failed: 0 }); drawJob(); }, 8000);
   });
@@ -673,8 +563,7 @@ function drawJob() {
 async function processFile(file, resume = null) {
   if (!job.docs) job.t0 = performance.now();
   const fileId = resume?.id || crypto.randomUUID();
-  const row = { name: file.name, pages: 0, done: 0 };
-  job.docs++; job.active.set(fileId, row);
+  job.docs++;
   fileHandles.set(fileId, file);
   processing.set(fileId, true);
   let lines = resume?.lines || 0;
@@ -689,7 +578,7 @@ async function processFile(file, resume = null) {
       docId: fileId, file, skip: resume?.skip,
       onOpen: ({ pages }) => {
         const todo = pages - (resume?.skip?.size || 0);
-        row.pages = todo; job.pages += todo;
+        job.pages += todo;
         store.updateFile(fileId, { pageCount: pages });
         drawJob();
       },
@@ -698,7 +587,7 @@ async function processFile(file, resume = null) {
         store.addPage(fileId, page, r.lines, { blocks: r.blocks });
         insights.addPage(fileId, page, r.lines, r.blocks, r.insights);
         lines += r.lines.length; modes[r.mode]++;
-        row.done++; job.pagesDone++;
+        job.pagesDone++;
         drawJob();
       },
     });
@@ -711,7 +600,7 @@ async function processFile(file, resume = null) {
     job.failed++;
     store.updateFile(fileId, { status: "error", note: String(e.message || e).split("\n")[0].slice(0, 200) });
   }
-  processing.delete(fileId); job.active.delete(fileId); job.docsDone++;
+  processing.delete(fileId); job.docsDone++;
   drawJob();
   semantic.onFileDone(fileId);
   scheduleSearch();
@@ -784,7 +673,7 @@ function renderLibrary() {
   tb.replaceChildren(frag);
   navigator.storage?.estimate?.().then((e) => {
     els.libUsage.textContent =
-      `Documents persist in this browser${e?.usage ? ` (using ${(e.usage / 1048576).toFixed(1)} MB)` : ""}. Export to keep a copy, move machines, or analyze the text elsewhere.`;
+      `Saved in this browser${e?.usage ? ` · ${(e.usage / 1048576).toFixed(1)} MB` : ""}`;
   });
 }
 
@@ -871,9 +760,9 @@ function setMode(m) {
   els.modes.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.mode === m));
   els.ciWrap.classList.toggle("hidden", m !== "regex");
   els.q.placeholder = {
-    regex: "Search with words or regex, e.g. invoice|receipt",
-    fuzzy: "Typo- and OCR-tolerant, e.g. modernist planing",
-    semantic: "Describe what you're looking for, e.g. why planners simplify cities",
+    regex: "Words or regex",
+    fuzzy: "Words, typos allowed",
+    semantic: "Describe what you're looking for",
   }[m];
   scheduleSearch();
 }
@@ -887,6 +776,7 @@ function switchTab(name) {
   $("#view-insights").classList.toggle("hidden", name !== "insights");
   insightsView.show(name === "insights");
   if (name === "library") renderLibrary();
+  if (name === "search") docGrid.schedule();
 }
 
 async function boot() {
@@ -957,15 +847,14 @@ async function boot() {
     if (confirm("Delete ALL stored files and extracted text?")) { fileHandles.clear(); for (const id of store.files.keys()) pool.cancel(id); store.clearAll(); semantic.clear(); insights.forget(); }
   };
 
-  store.addEventListener("docs", () => { updateStats(); if (els.q.value.trim() && mode !== "semantic") scheduleSearch(); scheduleMapRender(); });
-  store.addEventListener("files", () => { pageIndexStale = true; updateStats(); if (!$("#view-library").classList.contains("hidden")) renderLibrary(); scheduleMapRender(); });
+  store.addEventListener("docs", () => { updateStats(); if (els.q.value.trim() && mode !== "semantic") scheduleSearch(); docGrid.schedule(); });
+  store.addEventListener("files", () => { updateStats(); if (!$("#view-library").classList.contains("hidden")) renderLibrary(); docGrid.schedule(); });
 
-  // OCR loads while the library opens. Say how far along it is only if it takes a while.
-  const t0 = performance.now();
-  pool.onProgress = (p) => { if (starting && !els.q.value.trim() && performance.now() - t0 > 700) setStatus(p < 1 ? `setting up OCR (first visit only)… ${Math.floor(p * 100)}%` : "starting OCR…"); };
-  let starting = pool.start();
+  // OCR loads while the library opens; the setup panel says how far along it is.
+  const setup = new Setup($("#setup"));
+  pool.onProgress = (p) => { if (starting) setup.set("reader", p < 1 ? "download" : "start", p < 1 ? p : 0); };
+  starting = pool.start();
   starting.catch(() => {});
-  setStatus("loading library…");
   await store.init();
   window.__store = store; // debug: inspect docs/pages in devtools
   window.__semantic = semantic;
@@ -977,17 +866,22 @@ async function boot() {
 
   insights.restore();
   try {
-    const r = await starting;
+    await starting;
     starting = null;
-    setStatus(`ready — ${r.total} readers${r.gpu ? `, ${r.gpu} on the GPU` : ""}`);
-    setTimeout(() => { if (!els.q.value.trim()) setStatus(""); }, 4000);
+    setup.set("reader", "ready");
+    job.t0 = performance.now(); drawJob();         // waiting for setup is not reading time
     resumeUnfinished();
   } catch (e) {
     starting = null;
-    setStatus("OCR engine failed to load: " + String(e).slice(0, 100));
+    console.error("OCR engine failed to load", e);
+    setup.set("reader", "error");
   }
   // the entity model waits for OCR, so it can't slow down the first page
   await pool.all;
+  insights.addEventListener("change", () => {
+    const { state, loaded } = insights;
+    if (state !== "idle") setup.set("names", state === "loading" ? (loaded < 1 ? "download" : "start") : state, state === "loading" ? loaded : 0);
+  });
   insights.start(BASE).catch((e) => console.error("entity model failed to load", e));
 }
 

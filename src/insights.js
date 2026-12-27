@@ -19,7 +19,7 @@ export class Insights extends EventTarget {
     this.queue = [];               // pages waiting for the model
     this.labels = DEFAULT_LABELS.slice(); this.threshold = 0.5;
     try { const l = JSON.parse(localStorage.getItem("ls-labels") || "null"); if (Array.isArray(l) && l.length) this.labels = l; } catch { /* no storage */ }
-    this.state = "idle"; this.error = null; this.eps = null;
+    this.state = "idle"; this.error = null; this.eps = null; this.loaded = 0;   // share of the model downloaded
     this.words = 0; this.ms = 0;
     this.clusters = []; this.mentions = []; this.ofPage = new WeakMap();
     this.names = new NameBook();   // names found so far, to catch mentions the model missed
@@ -34,7 +34,7 @@ export class Insights extends EventTarget {
       this.state = "loading"; this.emit();
       this.w = new Worker(new URL("./ner.worker.js", import.meta.url), { type: "module" });
       this.pending = new Map(); this.seq = 0;
-      this.w.onmessage = ({ data: d }) => { const p = this.pending.get(d.id); this.pending.delete(d.id); d.ok ? p?.res(d) : p?.rej(new Error(d.error)); };
+      this.w.onmessage = ({ data: d }) => { if (d.progress) { this.loaded = d.progress; this.emit(); return; } const p = this.pending.get(d.id); this.pending.delete(d.id); d.ok ? p?.res(d) : p?.rej(new Error(d.error)); };
       this.w.onerror = (e) => { e.preventDefault?.(); for (const p of this.pending.values()) p.rej(new Error(e.message || "entity worker crashed")); this.pending.clear(); };
       this.call("init", { base, webgpu: true }).then((r) => { this.eps = r.eps; this.state = "ready"; this.emit(); res(); this.drain(); }, (e) => {
         this.state = "error"; this.error = String(e.message || e).slice(0, 200); this.starting = null; this.emit(); rej(e);
