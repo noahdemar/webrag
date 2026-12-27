@@ -112,9 +112,9 @@ async function doPage({ docId, file, page: i, force }) {
     if (force !== "ocr") {
       const tl = await pageTextRuns(page, vp).catch(() => null);
       if (tl && textLayerOk(tl)) {
-        const { boxes, texts, contentIdx } = runsToLines(tl.runs);
+        const { boxes, texts, contentIdx, cells } = runsToLines(tl.runs, ...(force || "").split(":").slice(2).map(Number));
         if (texts.length) {
-          const r = await engine.orderAndLayout(boxes, texts, vp.width, vp.height, { contentOrder: true, contentIdx });
+          const r = await engine.orderAndLayout(boxes, texts, vp.width, vp.height, { contentOrder: true, contentIdx, cells, gap: +(force || "").split(":")[1] || undefined });
           return { ...r, mode: "text", w: vp.width, h: vp.height, timings: { total_ms: performance.now() - t0 } };
         }
       }
@@ -138,7 +138,7 @@ const COMMANDS = {
   open: async ({ docId, file }) => (isPdf(file) ? { pages: (await pdfOf(docId, file)).numPages, kind: "pdf" } : { pages: 1, kind: "image" }),
   page: async (d) => {
     const { markdown, blocks, prof, ...r } = await doPage(d);
-    const c = compact(r.lines, blocks.map((b) => ({ label: b.label, n: b.text.split("\n").length })));
+    const c = compact(r.lines, blocks.map((b) => ({ label: b.label, n: b.text.split("\n").length, ...(b.table ? { table: b.table } : {}) })));
     return { ...r, ...c, insights: analysePage(c.lines, c.blocks), ...(d.markdown ? { markdown, prof } : {}) };
   },
   close: ({ docId }) => (closeDoc(docId), {}),

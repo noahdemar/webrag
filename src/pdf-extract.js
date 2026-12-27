@@ -145,10 +145,11 @@ export function textLayerOk({ runs, stats }) {
 /**
  * Group text-layer runs into line boxes — approximates indra's assign_runs:
  * cluster by vertical centre (half a median height), split at wide x gaps.
- * Returns {boxes: Float32Array(4n), texts: string[], contentIdx: number[]}
+ * Returns {boxes: Float32Array(4n), texts: string[], contentIdx: number[], cells}
+ * cells(i, gap): line i cut again at gaps wider than `gap` line heights -> [{box, text, contentIdx}]
  */
-export function runsToLines(runs) {
-  if (!runs.length) return { boxes: new Float32Array(0), texts: [], contentIdx: [] };
+export function runsToLines(runs, GAP = 1, GLUE = 0.15) {
+  if (!runs.length) return { boxes: new Float32Array(0), texts: [], contentIdx: [], cells: () => [] };
   const hs = runs.map((r) => r.box[3] - r.box[1]).sort((a, b) => a - b);
   const medH = median(hs.filter((v) => v > 0)) || 10;
   const cy = (r) => (r.box[1] + r.box[3]) / 2;
@@ -161,8 +162,15 @@ export function runsToLines(runs) {
     if (last && Math.abs(cy(r) - meanCy) < 0.5 * medH) last.push(i);
     else rows.push([i]);
   }
-  const GAP = 2.2; // split a row at gaps wider than this many line heights
-  const boxes = [], texts = [], contentIdx = [];
+  // GAP: split a row at gaps wider than this many line heights. GLUE: runs closer than this
+  // are pieces of one word ("Q" + "uite"), so no space goes between them.
+  const glued = (a, b) => { const gap = runs[b].box[0] - runs[a].box[2]; return Math.abs(gap) < GLUE * medH; };
+  const boxes = [], texts = [], contentIdx = [], members = [];
+  const join = (cur) => ({
+    box: [Math.min(...cur.map((i) => runs[i].box[0])), Math.min(...cur.map((i) => runs[i].box[1])), Math.max(...cur.map((i) => runs[i].box[2])), Math.max(...cur.map((i) => runs[i].box[3]))],
+    text: cur.map((i, k) => (k && !glued(cur[k - 1], i) ? " " : "") + runs[i].text).join("").replace(/\s+/g, " ").trim(),
+    contentIdx: Math.min(...cur.map((i) => runs[i].contentIdx)),
+  });
   for (const row of rows) {
     row.sort((a, b) => runs[a].box[0] - runs[b].box[0]);
     let cur = [];
@@ -178,19 +186,28 @@ export function runsToLines(runs) {
     flush();
     function flush() {
       if (!cur.length) return;
-      const x0 = Math.min(...cur.map((i) => runs[i].box[0]));
-      const y0 = Math.min(...cur.map((i) => runs[i].box[1]));
-      const x1 = Math.max(...cur.map((i) => runs[i].box[2]));
-      const y1 = Math.max(...cur.map((i) => runs[i].box[3]));
-      const text = cur.map((i) => runs[i].text).join(" ").replace(/\s+/g, " ").trim();
-      if (!text) { cur = []; curRight = -Infinity; return; }
-      boxes.push(x0, y0, x1, y1);
-      texts.push(text);
-      contentIdx.push(Math.min(...cur.map((i) => runs[i].contentIdx)));
+      const ln = join(cur);
+      if (!ln.text) { cur = []; curRight = -Infinity; return; }
+      boxes.push(...ln.box);
+      texts.push(ln.text);
+      contentIdx.push(ln.contentIdx);
+      members.push(cur);
       cur = []; curRight = -Infinity;
     }
   }
-  return { boxes: Float32Array.from(boxes), texts, contentIdx };
+  const cells = (k, gap) => {
+    const parts = [];
+    let right = Infinity;
+    for (const i of members[k]) {
+      if (runs[i].box[0] - right > gap * medH) parts.push([i]); else (parts[parts.length - 1] || parts[parts.push([]) - 1]).push(i);
+      right = Math.max(right === Infinity ? -Infinity : right, runs[i].box[2]);
+    }
+    const out = parts.map(join).filter((c) => c.text);
+    // cuts that mostly fall inside a phrase ("somely | before | and") mean loosely set prose, not cells
+    const mid = out.filter((c, i) => i && /[\p{Ll},;]$/u.test(out[i - 1].text) && /^\p{Ll}/u.test(c.text)).length;
+    return mid >= 2 && mid > (out.length - 1) / 2 ? [join(members[k])] : out;
+  };
+  return { boxes: Float32Array.from(boxes), texts, contentIdx, cells };
 }
 
 /** Render a page to grayscale Uint8Array at `scale` px/pt (canvas on main thread). */

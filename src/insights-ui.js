@@ -1,5 +1,6 @@
 // Insights tab: linked entities, and rules / formulas / facts, across the library.
 import { DEFAULT_LABELS } from "./insights.js";
+import { tableView, copyTable, toCsv, headRows } from "./tables.js";
 
 const h = (tag, props = {}, ...kids) => {
   const el = document.createElement(tag);
@@ -17,7 +18,7 @@ const n = (x, one, many = one + "s") => `${x.toLocaleString()} ${x === 1 ? one :
 const PAGE = 60;
 const DENSE_TYPES = [
   ["obligation", "Must"], ["prohibition", "Must not"], ["permission", "May"], ["condition", "Condition"],
-  ["limit", "Limit"], ["definition", "Definition"], ["formula", "Formula"], ["table", "Table"], ["fact", "Dense fact"], ["linked", "Connected"],
+  ["limit", "Limit"], ["definition", "Definition"], ["formula", "Formula"], ["fact", "Dense fact"], ["linked", "Connected"],
 ];
 const TYPE_NAME = Object.fromEntries(DENSE_TYPES);
 
@@ -32,7 +33,8 @@ export class InsightsView {
   build() {
     this.tabs = h("div", { class: "modes", role: "tablist", "aria-label": "Insight type" },
       h("button", { data: { t: "entities" }, onclick: () => this.go("entities") }, "Entities"),
-      h("button", { data: { t: "dense" }, onclick: () => this.go("dense") }, "Rules & formulas"));
+      h("button", { data: { t: "dense" }, onclick: () => this.go("dense") }, "Rules & formulas"),
+      h("button", { data: { t: "tables" }, onclick: () => this.go("tables") }, "Tables"));
     this.search = h("input", { type: "search", class: "ins-q", placeholder: "Filter by name or text", "aria-label": "Filter insights", spellcheck: "false", oninput: () => { this.q = this.search.value.trim().toLowerCase(); this.shown = PAGE; this.render(); } });
     this.status = h("div", { class: "qstatus", role: "status" });
     this.chips = h("div", { class: "chips" });
@@ -86,7 +88,7 @@ export class InsightsView {
       this.chips.replaceChildren(); this.list.replaceChildren(h("div", { class: "empty card" }, "No documents yet"));
       return;
     }
-    this.tab === "entities" ? this.renderEntities() : this.renderDense();
+    ({ entities: () => this.renderEntities(), dense: () => this.renderDense(), tables: () => this.renderTables() })[this.tab]();
   }
 
   drawChips(counts, name = (k) => k) {
@@ -144,7 +146,7 @@ export class InsightsView {
   renderDense() {
     const typeOf = (d) => (d.kind === "rule" ? d.type : d.kind), q = this.q, counts = new Map(), all = [];
     for (const d of this.insights.dense()) {
-      if (q && !d.text.toLowerCase().includes(q)) continue;
+      if (d.kind === "table" || q && !d.text.toLowerCase().includes(q)) continue;
       const t = typeOf(d);
       counts.set(t, (counts.get(t) || 0) + 1);
       if (d.kind === "rule" || d.kind === "formula") { d.links = this.insights.linksOf(d); d.linked = d.links.needs.length + d.links.usedBy.length; }
@@ -158,6 +160,28 @@ export class InsightsView {
     this.list.replaceChildren(...all.slice(0, this.shown).map((d) => this.denseRow(d, typeOf(d))),
       ...[this.more(all.length) || (!all.length && h("div", { class: "nores" }, "No matches"))].filter(Boolean));
   }
+
+  renderTables() {
+    const q = this.q, all = [...this.tables.all()].filter((t) => !q || t.title.toLowerCase().includes(q) || t.rows.some((r) => r.some((c) => c[0].toLowerCase().includes(q))));
+    this.chips.replaceChildren();
+    this.status.textContent = all.length ? n(all.length, "table") : "";
+    this.list.replaceChildren(...all.slice(0, this.shown).map((t) => this.tableRow(t)),
+      ...[this.more(all.length) || (!all.length && h("div", { class: "nores" }, q ? "No matches" : "No tables found"))].filter(Boolean));
+  }
+
+  tableRow(t) {
+    const key = `${t.fileId}:${t.page}:${t.from}`, FEW = 8, head = headRows(t.rows), body = t.rows.slice(head), all = this.open.has(key) || body.length <= FEW + 2, from = `${this.fileName(t.fileId)} · p${t.page + 1}`;
+    const row = h("div", { class: "table-card-row" },
+      h("div", { class: "table-top" },
+        h("div", {}, t.title && h("div", { class: "tbl-title" }, t.title), h("button", { class: "where", title: "Open the page", onclick: () => this.openItems([{ ...t, ranges: this.linesOf(t) }]) }, from)),
+        h("div", { class: "table-acts" },
+          h("button", { class: "btn small", onclick: () => copyTable(t).then(() => this.notify("Table copied"), () => this.notify("Couldn't copy the table")) }, "Copy"),
+          h("button", { class: "btn small", onclick: () => this.download(new Blob(["\ufeff" + toCsv(t)], { type: "text/csv" }), `${this.fileName(t.fileId).replace(/\.\w+$/, "")}-p${t.page + 1}-table.csv`) }, "CSV"))),
+      tableView(t, { rows: all ? null : body.slice(0, FEW) }),
+      !all && h("button", { class: "tbl-more", onclick: () => { this.open.add(key); row.replaceWith(this.tableRow(t)); } }, `Show all ${body.length.toLocaleString()} rows`));
+    return row;
+  }
+  linesOf(t) { return Array.from({ length: t.n }, (_, k) => [t.from + k, 0, this.lineOf(t.fileId, t.page, t.from + k)?.text.length || 0]); }
 
   denseRow(d, type) {
     const facts = [d.kind === "rule" && d.type !== "definition" && d.subject && ["Who or what", d.subject], d.type === "definition" && ["Term", d.subject],
@@ -221,6 +245,7 @@ export class InsightsView {
     const data = {
       created: new Date().toISOString(), labels: I.labels,
       entities: I.clusters.map((c) => ({ name: c.name, type: c.label, count: c.count, documents: c.docs, aliases: c.aliases, mentions: c.mentions.map((i) => ({ text: I.mentions[i].text, ...at(I.mentions[i]), confidence: I.mentions[i].score })) })),
+      tables: [...this.tables.all()].map((t) => ({ ...at(t), title: t.title, heading_rows: headRows(t.rows), rows: t.rows.map((r) => r.map(([text, span]) => (span > 1 ? { text, columns: span } : text))) })),
       highlights: [...I.dense()].map(({ fileId, page, i, ranges, follows, ...d }) => {
         const id = (x) => `${this.fileName(x.fileId)}#p${x.page + 1}.${x.i + 1}`, { needs } = I.linksOf({ fileId, page, i });
         return { id: id({ fileId, page, i }), ...at({ fileId, page }), ...d, ...(needs.length ? { relies_on: needs.map((e) => ({ how: e.how, via: e.via, to: e.to.map(id), ...(e.missing ? { not_found: true } : {}) })) } : {}) };

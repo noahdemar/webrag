@@ -1,9 +1,9 @@
 // Precise match highlights on the source page.
 //
 // A stored line is runsToLines' join of text-layer runs, so for text-layer
-// pages we re-read the page's runs, rebuild the same line string while keeping
-// a char -> (run, offset) map, and measure glyph advances in the run's font to
-// get sub-run x extents. OCR lines (or anything that doesn't rebuild exactly)
+// pages we re-read the page's runs, match them to the line letter by letter,
+// and measure glyph advances in the run's font to get sub-run x extents. OCR
+// lines (or anything whose letters don't match)
 // fall back to proportional placement inside the line box.
 import { pageTextRuns } from "./pdf-extract.js";
 
@@ -22,22 +22,20 @@ function lineRuns(runs, box) {
     .sort((a, b) => a.box[0] - b.box[0]);
 }
 
-/** Rebuild runsToLines' text: join(" "), collapse whitespace, trim. */
-function rebuild(runs) {
-  let text = "";
-  const map = [];        // string index -> [runIdx, charIdx] | null
-  let pendingSpace = false;
-  runs.forEach((r, ri) => {
-    if (ri > 0) pendingSpace = true;
-    for (let ci = 0; ci < r.text.length; ci++) {
-      const ch = r.text[ci];
-      if (/\s/.test(ch)) { pendingSpace = true; continue; }
-      if (pendingSpace && text.length) { text += " "; map.push(null); }
-      pendingSpace = false;
-      text += ch; map.push([ri, ci]);
-    }
-  });
-  return { text, map };
+/** Where each character of a stored line sits: string index -> [runIdx, charIdx], null for
+ *  spaces (they depend on how runs were joined). Null when the letters don't agree. */
+function place(runs, text) {
+  const at = [];
+  runs.forEach((r, ri) => { for (let ci = 0; ci < r.text.length; ci++) if (!/\s/.test(r.text[ci])) at.push([ri, ci]); });
+  let k = 0;
+  const map = [];
+  for (const ch of text) for (let u = 0; u < ch.length; u++) {
+    if (/\s/.test(ch)) { map.push(null); continue; }
+    const m = at[k++];
+    if (!m || runs[m[0]].text[m[1]] !== ch[u]) return null;
+    map.push(m);
+  }
+  return k === at.length ? map : null;
 }
 
 // Text-layer boxes span baseline -> baseline + declared font size, which on
@@ -102,20 +100,19 @@ export async function pageRuns(page, viewport) {
 export function lineRangeRects(runs, line, ranges) {
   const out = [];
   if (!line.box) return out;
-  let lr = null, rb = null;
+  let lr = null, map = null;
   if (runs) {
     lr = lineRuns(runs, line.box);
-    rb = lr.length ? rebuild(lr) : null;
+    map = lr.length ? place(lr, line.text) : null;
   }
-  const exact = rb && rb.text === line.text;
   for (const [a, b] of ranges) {
     if (b <= a) continue;
-    if (!exact) { out.push({ rect: boxRect(line.text, line.box, a, b), exact: false }); continue; }
+    if (!map) { out.push({ rect: boxRect(line.text, line.box, a, b), exact: false }); continue; }
     // walk chars, emitting one rect per contiguous run segment
     let cur = null;
     const flush = () => { if (cur) out.push({ rect: runRect(lr[cur.ri], cur.i0, cur.i1, runs), exact: true }); cur = null; };
     for (let i = a; i < b; i++) {
-      const m = rb.map[i];
+      const m = map[i];
       if (!m) continue;
       const [ri, ci] = m;
       if (cur && cur.ri === ri && ci === cur.i1) cur.i1 = ci + 1;

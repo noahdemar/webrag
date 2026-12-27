@@ -53,7 +53,7 @@ export class DocGrid {
     if (!files.length) return;
 
     const pages = files.reduce((s, f) => s + (f.pageCount || 0), 0);
-    put(this.head, found ? `${found.size.toLocaleString()} of ${n(files.length, "document")} match` : n(files.length, "document") + (pages ? ` · ${n(pages, "page")}` : ""));
+    put(this.head, found ? `${found.size.toLocaleString()} of ${n(files.length, "document")} ${files.length === 1 ? "matches" : "match"}` : n(files.length, "document") + (pages ? ` · ${n(pages, "page")}` : ""));
     this.root.querySelector(".lg-m").classList.toggle("hidden", !found);
 
     // while searching, documents with matches come first

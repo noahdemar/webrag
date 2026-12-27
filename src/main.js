@@ -15,6 +15,7 @@ import { pageRuns, lineRangeRects } from "./highlight.js";
 import { Semantic } from "./semantic.js";
 import { DocGrid } from "./doc-grid.js";
 import { Setup } from "./setup.js";
+import { Tables, tableView, headRows, marked } from "./tables.js";
 
 const $ = (s) => document.querySelector(s);
 const els = {
@@ -40,13 +41,14 @@ const BASE = new URL("./", location.href).href;
 const pool = new PagePool({ base: BASE });
 const insights = new Insights(store);
 const semantic = new Semantic(store);
+const tables = new Tables(store);
 let gpu = null;
 const fileHandles = new Map();   // fileId -> File (this session; OPFS otherwise)
 const processing = new Map();    // fileId -> true while parsing
 let mode = "regex";              // regex | fuzzy | semantic
 let pattern = null, patternSrc = null, patternFlags = null;
 let searching = false, searchQueued = false;
-let searchMs = 0, lastSearchT = 0, searchTimer = null;
+let lastSearchT = 0, searchTimer = null;
 let last = { res: null, order: [], scores: null };   // current results
 
 let semanticAllowed = false;     // advanced option; off by default
@@ -159,7 +161,7 @@ async function runSearch() {
     searching = false;
     return;
   }
-  const t0 = performance.now(), { epoch } = store;
+  const { epoch } = store;
   const r = mode === "fuzzy" ? await runFuzzy(src)
     : mode === "semantic" ? await runSemantic(src)
     : await runRegex(src, flags);
@@ -169,7 +171,6 @@ async function runSearch() {
     searching = false;
     return;
   }
-  searchMs = performance.now() - t0;
   last = { res: r.res, order: r.order, scores: r.scores || null };
   renderResults(r);
   searching = false;
@@ -196,34 +197,42 @@ function strRanges(d) {
   return spans.map(([s, e, err]) => [map[Math.min(s, CAP)], map[Math.min(e, CAP)], err]);
 }
 
-function escHtml(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
 const pageKey = (doc) => doc.fileId + ":" + doc.page;
+
+/** The rows of a table that match, under its headings. */
+function tableHit(t, hits, titled) {
+  const lines = new Set(hits.map((d) => store.docs[d].lineIdx)), head = headRows(t.rows), MOST = 6;
+  const rows = t.rows.slice(head).filter((r) => r.some(([, , ls]) => ls?.some((k) => lines.has(t.from + k))));
+  const idxs = store.pageDocIdxs(t.fileId, t.page);
+  const view = tableView(t, { rows: rows.length ? rows.slice(0, MOST) : t.rows.slice(head, head + 3), lineText: (l) => store.docs[idxs[l]]?.text || "", mark: (l) => (lines.has(l) ? strRanges(idxs[l]) : []) });
+  view.removeAttribute("tabindex");
+  const out = [view];
+  if (t.title && !titled) { const c = document.createElement("div"); c.className = "tbl-title"; c.textContent = t.title; out.unshift(c); }
+  if (rows.length > MOST) { const x = document.createElement("div"); x.className = "ctx"; x.textContent = `${rows.length - MOST} more rows match`; out.push(x); }
+  return out;
+}
 
 function renderResults(r) {
   const R = els.results;
   const { order } = r;
   let total = 0;
-  for (const d of order) total += last.res[d].length;
-  const head = mode === "semantic"
-    ? r.note
-    : `${total.toLocaleString()} match${total === 1 ? "" : "es"} in ${order.length.toLocaleString()} line${order.length === 1 ? "" : "s"}${r.note ? " · " + r.note : ""}`;
-  els.qstatus.textContent = `${head} · ${searchMs.toFixed(1)}ms${processing.size ? " · parsing…" : ""}`;
+  const on = new Set();
+  for (const d of order) { total += last.res[d].length; on.add(pageKey(store.docs[d])); }
+  els.qstatus.textContent = (mode === "semantic" ? r.note
+    : `${total.toLocaleString()} match${total === 1 ? "" : "es"}${total ? ` on ${on.size.toLocaleString()} page${on.size === 1 ? "" : "s"}` : ""}`) + (processing.size ? " · still reading" : "");
   const LIMIT = 400;
   const frag = document.createDocumentFragment();
   let lastKey = "";
   if (r.passages) {
     for (const h of r.passages) {
       if (!h.docs.length) continue;
-      const doc = store.docs[h.docs[0]], end = store.docs[h.docs[h.docs.length - 1]];
+      const doc = store.docs[h.docs[0]];
       const row = document.createElement("div");
       row.className = "res passage";
-      row.dataset.doc = h.docs[0];
+      row.dataset.doc = h.docs[0]; row.tabIndex = 0; row.setAttribute("role", "button");
       const head = document.createElement("div");
       head.className = "p-head";
-      head.innerHTML = `<span class="p-file"></span><span class="where">p${doc.page + 1} · L${doc.lineIdx + 1}–${end.lineIdx + 1}</span><span class="score">${Math.round(h.score * 100)}%</span>`;
+      head.innerHTML = `<span class="p-file"></span><span class="where">p${doc.page + 1} </span><span class="score">${Math.round(h.score * 100)}%</span>`;
       head.querySelector(".p-file").textContent = doc.fileName;
       const body = document.createElement("div");
       body.className = "p-text";
@@ -232,54 +241,52 @@ function renderResults(r) {
       frag.appendChild(row);
     }
   }
-  const lineOrder = r.passages ? [] : order;   // passages render above instead
-  lineOrder.slice(0, LIMIT).forEach((d) => {
-    const doc = store.docs[d];
+  const lineOrder = r.passages ? [] : order.slice(0, LIMIT);   // passages render above instead
+  const inTable = new Map();       // matches in one table show together, as rows of it
+  const rowOf = (d) => { const { lineIdx } = store.docs[d], t = tables.at(store.docs[d]); return t?.rows.some((r) => r.some(([, , ls]) => ls?.includes(lineIdx - t.from))) ? t : null; };
+  for (const d of lineOrder) { const t = rowOf(d); if (t) inTable.get(t)?.push(d) || inTable.set(t, [d]); }
+  const row = (d) => {
+    const el = document.createElement("div");
+    el.className = "res"; el.dataset.doc = d; el.tabIndex = 0; el.setAttribute("role", "button");
+    return el;
+  };
+  lineOrder.forEach((d) => {
+    const doc = store.docs[d], t = rowOf(d), hits = t && inTable.get(t);
+    if (hits && hits[0] !== d) return;
     const key = pageKey(doc);
     if (key !== lastKey) {
       lastKey = key;
       const h = document.createElement("div");
       h.className = "res-head";
-      h.textContent = `${doc.fileName} — page ${doc.page + 1}`;
-      if (last.scores) {
-        const sc = document.createElement("span");
-        sc.className = "score";
-        sc.textContent = `${Math.round(last.scores.get(d) * 100)}% similar`;
-        h.appendChild(sc);
-      }
+      h.textContent = `${doc.fileName} · page ${doc.page + 1}`;
       frag.appendChild(h);
     }
-    const row = document.createElement("div");
-    row.className = "res";
-    row.dataset.doc = d;
-    const { before, after } = store.context(d, 1);
-    const ctxB = before.map((x) => `<div class="ctx">${escHtml(x.text)}</div>`).join("");
-    const ctxA = after.map((x) => `<div class="ctx">${escHtml(x.text)}</div>`).join("");
-    let html = "", cur = 0;
-    if (mode === "semantic") html = escHtml(doc.text);
+    const el = row(d);
+    if (t) el.append(...tableHit(t, hits, lineOrder.some((x) => pageKey(store.docs[x]) === key && t.title.includes(store.docs[x].text))));
     else {
-      for (const [a, b, err] of strRanges(d)) {
-        if (b <= a || a < cur) continue;
-        const cls = err ? ` class="fz" title="${err} edit${err > 1 ? "s" : ""}"` : "";
-        html += escHtml(doc.text.slice(cur, a)) + `<mark${cls}>` + escHtml(doc.text.slice(a, b)) + "</mark>";
-        cur = b;
-      }
-      html += escHtml(doc.text.slice(cur));
+      const { before, after } = store.context(d, 1), near = (x) => { const c = document.createElement("div"); c.className = "ctx"; c.textContent = x.text; return c; };
+      const line = document.createElement("div");
+      line.className = "line";
+      line.append(...marked(doc.text, strRanges(d)), doc.fullLen > CAP ? " …" : "");
+      el.append(...before.map(near), line, ...after.map(near));
     }
-    if (doc.fullLen > CAP) html += " …";
-    row.innerHTML = `<div class="where">p${doc.page + 1} · L${doc.lineIdx + 1}</div><div>${mode === "semantic" ? "" : ctxB}<div class="line">${html}</div>${mode === "semantic" ? "" : ctxA}</div>`;
-    frag.appendChild(row);
+    frag.appendChild(el);
   });
-  if (lineOrder.length > LIMIT) {
+  if (order.length > LIMIT && !r.passages) {
     const more = document.createElement("div");
     more.className = "nores";
-    more.textContent = `… and ${(lineOrder.length - LIMIT).toLocaleString()} more lines — refine the search`;
+    more.textContent = `${(order.length - LIMIT).toLocaleString()} more. Narrow the search to see them.`;
     frag.appendChild(more);
   }
   if (!order.length && !r.silent && !r.passages?.length) {
     const none = document.createElement("div");
     none.className = "nores";
-    none.textContent = processing.size ? "No matches yet — still parsing" : "No matches";
+    none.textContent = processing.size ? "No matches yet" : "No matches";
+    if (mode === "regex") {
+      const b = document.createElement("button");
+      b.className = "btn"; b.textContent = "Allow typos"; b.onclick = () => { setMode("fuzzy"); els.q.focus(); };
+      none.append(b);
+    }
     frag.appendChild(none);
   }
   R.replaceChildren(frag);
@@ -373,30 +380,35 @@ async function pdfFor(fileId, file) {
 /** Open the viewer on a page key; `focusDoc` is scrolled to and emphasised. */
 function openViewer(key, focusDoc = -1) {
   viewer.marks = null;
-  const keys = [...pageHitMap.keys()];
-  viewer.pages = keys.length ? keys : [key];
+  // step through the matching pages, or through the document when this page isn't one of them
+  const id = key.slice(0, key.lastIndexOf(":"));
+  viewer.pages = pageHitMap.has(key) ? [...pageHitMap.keys()] : Array.from({ length: store.files.get(id)?.pageCount || 1 }, (_, p) => `${id}:${p}`);
   viewer.idx = Math.max(0, viewer.pages.indexOf(key));
-  if (!viewer.pages.includes(key)) { viewer.pages = [key]; viewer.idx = 0; }
   viewer.focus = focusDoc;
-  els.viewer.classList.remove("hidden");
-  document.body.classList.add("noscroll");
-  showViewerPage();
+  showViewer();
 }
 
 /** Open the viewer on insight spans: marks = Map(pageKey -> [[lineIdx,a,b], …]). */
 function openMarks(marks, key) {
   viewer.marks = marks;
   viewer.pages = [...marks.keys()]; viewer.idx = Math.max(0, viewer.pages.indexOf(key)); viewer.focus = -1;
+  showViewer();
+}
+
+function showViewer() {
+  if (els.viewer.classList.contains("hidden")) viewer.from = document.activeElement;      // where to go back to
   els.viewer.classList.remove("hidden");
   document.body.classList.add("noscroll");
+  els.vClose.focus({ preventScroll: true });
   showViewerPage();
 }
-const insightsView = new InsightsView($("#view-insights"), { store, insights, openMarks, sourceFile, pdfFor: (id, f) => pdfFor(id, f), download, stamp: () => stamp(), dpi: DPI });
+const insightsView = new InsightsView($("#view-insights"), { store, tables, notify: (t) => notify(t), openPage: (key) => openViewer(key), insights, openMarks, sourceFile, pdfFor: (id, f) => pdfFor(id, f), download, stamp: () => stamp(), dpi: DPI });
 
 function closeViewer() {
   els.viewer.classList.add("hidden");
   document.body.classList.remove("noscroll");
   viewer.token++;
+  viewer.from?.focus?.({ preventScroll: true });
 }
 
 function stepViewer(dir) {
@@ -421,7 +433,7 @@ async function showViewerPage() {
   const nHits = hits.reduce((s, d) => s + (last.res?.[d]?.length || 0), 0);
   els.vSub.textContent = `Page ${pageNo + 1}${f?.pageCount ? ` of ${f.pageCount}` : ""}` +
     (hits.length && !marks ? ` · ${nHits} ${mode === "semantic" ? "line" : "match"}${nHits === 1 ? "" : mode === "semantic" ? "s" : "es"}` : "") +
-    (viewer.pages.length > 1 ? ` · ${marks ? "" : "result "}page ${viewer.idx + 1}/${viewer.pages.length}` : "");
+    (viewer.pages.length > 1 && (marks || hits.length) ? ` · result ${viewer.idx + 1} of ${viewer.pages.length}` : "");
   els.vPrev.disabled = els.vNext.disabled = viewer.pages.length < 2;
   els.vPage.classList.add("loading");
 
@@ -560,6 +572,7 @@ function drawJob() {
   });
 }
 
+let lastAdded = 0;               // no two alike, so files stay in the order they were added
 async function processFile(file, resume = null) {
   if (!job.docs) job.t0 = performance.now();
   const fileId = resume?.id || crypto.randomUUID();
@@ -569,7 +582,7 @@ async function processFile(file, resume = null) {
   let lines = resume?.lines || 0;
   const modes = { text: 0, ocr: 0 };
   if (!resume) {
-    store.addFile({ id: fileId, name: file.name, size: file.size, modified: file.lastModified, pageCount: 0, addedAt: Date.now(), mode: "", status: "parsing", lines: 0, note: "" });
+    store.addFile({ id: fileId, name: file.name, size: file.size, modified: file.lastModified, pageCount: 0, addedAt: (lastAdded = Math.max(Date.now(), lastAdded + 1)), mode: "", status: "parsing", lines: 0, note: "" });
     store.saveOriginal(fileId, file);
   }
   updateStats(); drawJob();
@@ -617,7 +630,7 @@ function processFiles(files) {
     have.add(k);
     processFile(f);
   }
-  if (dup || other) setStatus([dup && `${dup} already in your library`, other && `${other} not a PDF or image`].filter(Boolean).join(" · "));
+  if (dup || other) notify([dup && `${dup} already in your library`, other && `${other} not a PDF or image`].filter(Boolean).join(" · "));
 }
 
 /** Files from a drop, walking into folders. Entries must be grabbed synchronously. */
@@ -661,16 +674,20 @@ function renderLibrary() {
       <td class="file"></td>
       <td class="num">${pagesDone}/${f.pageCount || "?"}</td>
       <td class="num">${(f.lines || 0).toLocaleString()}</td>
-      <td>${f.mode || ""}</td>
+      <td>${{ text: "Text", ocr: "Scan", "text + ocr": "Text and scan" }[f.mode] || ""}</td>
       <td class="date">${new Date(f.addedAt).toLocaleDateString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</td>
       <td><span class="pill ${cls}"></span></td>
-      <td class="row-actions"><button data-del="${f.id}">delete</button></td>`;
-    tr.querySelector(".file").textContent = f.name;
-    tr.querySelector(".file").title = f.name;
-    tr.querySelector(".pill").textContent = f.status + (f.note ? " · " + f.note : "");
+      <td class="row-actions"><button data-del="${f.id}">Delete</button></td>`;
+    const open = document.createElement("button");
+    open.className = "doc-name"; open.textContent = open.title = f.name; open.dataset.open = f.id; open.disabled = !f.pageCount;
+    tr.querySelector(".file").append(open);
+    tr.querySelector("[data-del]").setAttribute("aria-label", `Delete ${f.name}`);
+    tr.querySelector(".pill").textContent = f.status === "error" ? "Couldn't be read" : f.status === "done" ? f.note || "Ready" : "Reading";
+    tr.querySelector(".pill").title = f.note || "";
     frag.appendChild(tr);
   }
   tb.replaceChildren(frag);
+  for (const b of [els.exportBtn, els.parquetBtn, els.clearBtn]) b.disabled = !rows.length;
   navigator.storage?.estimate?.().then((e) => {
     els.libUsage.textContent =
       `Saved in this browser${e?.usage ? ` · ${(e.usage / 1048576).toFixed(1)} MB` : ""}`;
@@ -691,7 +708,7 @@ async function busy(btn, label, fn) {
   const prev = btn.textContent;
   btn.disabled = true;
   btn.textContent = label;
-  try { await fn(); } catch (e) { setStatus(String(e).slice(0, 140)); console.error(e); } finally {
+  try { await fn(); } catch (e) { notify(`${prev} failed: ${String(e.message || e).slice(0, 120)}`); console.error(e); } finally {
     btn.disabled = false;
     btn.textContent = prev;
   }
@@ -728,13 +745,22 @@ const exportParquet = () => busy(els.parquetBtn, "Exporting…", async () => {
 const importDump = (file) => busy(els.importBtn, "Importing…", async () => {
   const n = await store.importDump(await file.text());
   insights.restore();
-  setStatus(`imported ${n} file(s) from dump`);
+  notify(`Restored ${n} document${n === 1 ? "" : "s"}`);
   scheduleSearch();
 });
 
 // ---------- chrome ----------
 
 function setStatus(s) { els.qstatus.textContent = s; }
+
+let noticeTimer = 0;
+/** A short message at the bottom of the window, whatever tab is open. */
+function notify(text) {
+  const el = $("#notice");
+  el.textContent = text; el.classList.add("on");
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => el.classList.remove("on"), 4000);
+}
 
 function updateStats() {
   const s = store.stats();
@@ -769,7 +795,9 @@ function setMode(m) {
 
 // ---------- wiring ----------
 
+const scrolled = {};            // tab -> where it was left
 function switchTab(name) {
+  scrolled[document.querySelector(".tab.active").dataset.tab] = scrollY;
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
   $("#view-search").classList.toggle("hidden", name !== "search");
   $("#view-library").classList.toggle("hidden", name !== "library");
@@ -777,6 +805,7 @@ function switchTab(name) {
   insightsView.show(name === "insights");
   if (name === "library") renderLibrary();
   if (name === "search") docGrid.schedule();
+  scrollTo(0, scrolled[name] || 0);
 }
 
 async function boot() {
@@ -795,9 +824,12 @@ async function boot() {
 
   const dz = els.dropzone;
   const prevent = (e) => { e.preventDefault(); e.stopPropagation(); };
-  ["dragenter", "dragover"].forEach((ev) => document.addEventListener(ev, (e) => { prevent(e); dz.classList.add("drag"); }));
-  ["dragleave", "drop"].forEach((ev) => document.addEventListener(ev, (e) => { prevent(e); if (ev === "drop" || e.target === document) dz.classList.remove("drag"); }));
-  document.addEventListener("drop", async (e) => processFiles(await droppedFiles(e.dataTransfer)));
+  ["dragenter", "dragover"].forEach((ev) => document.addEventListener(ev, (e) => { prevent(e); if (e.dataTransfer?.types.includes("Files")) document.body.classList.add("dragging"); }));
+  ["dragleave", "drop"].forEach((ev) => document.addEventListener(ev, (e) => { prevent(e); if (ev === "drop" || !e.relatedTarget) document.body.classList.remove("dragging"); }));
+  document.addEventListener("drop", async (e) => {
+    const files = await droppedFiles(e.dataTransfer);
+    if (files.length) { switchTab("search"); processFiles(files); }
+  });
   const folderInput = $("#folder-input");
   dz.onclick = (e) => (e.target.closest("[data-folder]") ? folderInput : els.fileInput).click();
   for (const inp of [els.fileInput, folderInput]) inp.onchange = () => { processFiles([...inp.files]); inp.value = ""; };
@@ -823,17 +855,22 @@ async function boot() {
 
   let debounce = null;
   els.q.addEventListener("input", () => {
+    clear.classList.toggle("hidden", !els.q.value);
     clearTimeout(debounce);
     debounce = setTimeout(scheduleSearch, mode === "semantic" ? 350 : 80);
   });
   els.ci.addEventListener("change", scheduleSearch);
   els.results.addEventListener("click", (e) => {
     const row = e.target.closest(".res");
-    if (row) openViewer(pageKey(store.docs[+row.dataset.doc]), +row.dataset.doc);
+    if (row && !getSelection().toString()) openViewer(pageKey(store.docs[+row.dataset.doc]), +row.dataset.doc);
   });
+  els.results.addEventListener("keydown", (e) => { if ((e.key === "Enter" || e.key === " ") && e.target.matches(".res")) { e.preventDefault(); e.target.click(); } });
+  const clear = $("#q-clear");
+  clear.onclick = () => { els.q.value = ""; clear.classList.add("hidden"); scheduleSearch(); els.q.focus(); };
   els.libTable.addEventListener("click", (e) => {
+    if (e.target.dataset?.open) return openViewer(`${e.target.dataset.open}:0`);
     const id = e.target.dataset?.del;
-    if (id && confirm("Delete this file and its extracted text?")) {
+    if (id && confirm(`Delete ${store.files.get(id)?.name}?`)) {
       fileHandles.delete(id);
       pool.cancel(id);
       store.deleteFile(id).then(() => { semantic.onFileDeleted(id); insights.forget(id); renderLibrary(); scheduleSearch(); });
@@ -844,7 +881,7 @@ async function boot() {
   els.importBtn.onclick = () => els.importFile.click();
   els.importFile.onchange = () => { if (els.importFile.files[0]) importDump(els.importFile.files[0]); els.importFile.value = ""; };
   els.clearBtn.onclick = () => {
-    if (confirm("Delete ALL stored files and extracted text?")) { fileHandles.clear(); for (const id of store.files.keys()) pool.cancel(id); store.clearAll(); semantic.clear(); insights.forget(); }
+    if (confirm(`Delete all ${store.files.size} documents? This can't be undone.`)) { fileHandles.clear(); for (const id of store.files.keys()) pool.cancel(id); store.clearAll(); semantic.clear(); insights.forget(); }
   };
 
   store.addEventListener("docs", () => { updateStats(); if (els.q.value.trim() && mode !== "semantic") scheduleSearch(); docGrid.schedule(); });

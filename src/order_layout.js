@@ -337,7 +337,9 @@ function mergeWrapped(rows, boxes) {
 
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-export function tableHtml(boxes, texts) {
+/** Grid from positions alone: {rows: [[[text, columns it spans, lines], …], …], title?}.
+ *  own: the line each box came from. */
+export function gridByPlace(boxes, texts, own = texts.map((_, i) => i)) {
   let rows = tableRows(boxes);
   const x0min = Math.min(...[...Array(texts.length).keys()].map((i) => boxes[4 * i]));
   const x1max = Math.max(...[...Array(texts.length).keys()].map((i) => boxes[4 * i + 2]));
@@ -350,7 +352,8 @@ export function tableHtml(boxes, texts) {
     const keep = [...Array(texts.length).keys()].filter((k) => k !== rows[0][0]);
     const kb = new Float32Array(keep.length * 4);
     keep.forEach((v, i) => kb.set(boxes.subarray(4 * v, 4 * v + 4), 4 * i));
-    return texts[rows[0][0]] + "\n\n" + tableHtml(kb, keep.map((k) => texts[k]));
+    const rest = gridByPlace(kb, keep.map((k) => texts[k]), keep.map((k) => own[k]));
+    return { ...rest, title: [texts[rows[0][0]], rest.title].filter(Boolean).join("\n\n") };
   }
   const width = Math.max(...rows.map((r) => r.length));
   const full = rows.filter((r) => r.length === width);
@@ -366,9 +369,7 @@ export function tableHtml(boxes, texts) {
     for (let c = 0; c < width; c++) if (x < edges[c + 1]) return c;
     return width - 1;
   };
-  const out = ["<table>"];
-  rows.forEach((r, ri) => {
-    const tag = ri === 0 && rows.length > 1 ? "th" : "td";
+  const out = rows.map((r) => {
     const cells = new Map();
     for (const k of [...r].sort((a, b) => boxes[4 * a + 1] - boxes[4 * b + 1] || boxes[4 * a] - boxes[4 * b])) {
       const bx0 = boxes[4 * k], bx1 = boxes[4 * k + 2];
@@ -382,21 +383,20 @@ export function tableHtml(boxes, texts) {
       const c0 = span[0];
       const prev = cells.get(c0);
       const text = prev ? prev[1] + " " + texts[k] : texts[k];
-      cells.set(c0, [prev ? Math.max(prev[0], span.length) : span.length, text]);
+      cells.set(c0, [prev ? Math.max(prev[0], span.length) : span.length, text, [...(prev?.[2] || []), own[k]]]);
     }
     const tds = [];
     let c = 0;
     while (c < width) {
       if (cells.has(c)) {
-        const [n2, text] = cells.get(c);
-        tds.push(`<${tag}${n2 > 1 ? ` colspan="${n2}"` : ""}>${esc(text)}</${tag}>`);
+        const [n2, text, from] = cells.get(c);
+        tds.push([text, n2, from]);
         c += n2;
-      } else { tds.push(`<${tag}></${tag}>`); c++; }
+      } else { tds.push(["", 1, []]); c++; }
     }
-    out.push("<tr>" + tds.join("") + "</tr>");
+    return tds;
   });
-  out.push("</table>");
-  return out.join("\n");
+  return { rows: out };
 }
 
 function headsPlausible(boxes, tab, n) {
@@ -416,16 +416,16 @@ function headsPlausible(boxes, tab, n) {
   return bad <= 0.1 * cells.length;
 }
 
-function tableHtmlHeads(boxes, texts, tab, n) {
+/** Grid from the model's own row, column and cell scores. */
+function gridByModel(boxes, texts, tab, n) {
   // tab: [3][n][n] flat — same row / column / cell logits
   const cells = cluster(tab[2], n);
   const cb = cells.map((c) => [
     Math.min(...c.map((k) => boxes[4 * k])), Math.min(...c.map((k) => boxes[4 * k + 1])),
     Math.max(...c.map((k) => boxes[4 * k + 2])), Math.max(...c.map((k) => boxes[4 * k + 3])),
   ]);
-  const ctext = cells.map((c) =>
-    [...c].sort((a, b) => boxes[4 * a + 1] - boxes[4 * b + 1] || boxes[4 * a] - boxes[4 * b])
-      .map((k) => texts[k]).join(" "));
+  for (const c of cells) c.sort((a, b) => boxes[4 * a + 1] - boxes[4 * b + 1] || boxes[4 * a] - boxes[4 * b]);
+  const ctext = cells.map((c) => c.map((k) => texts[k]).join(" "));
   const m = cells.length;
   const cellLogits = (k) => {
     const out = new Float32Array(m * m);
@@ -454,29 +454,51 @@ function tableHtmlHeads(boxes, texts, tab, n) {
     const key = rowOf.get(c) * 4096 + c0;
     if (grid.has(key)) {
       const g = grid.get(key);
-      grid.set(key, [Math.max(g[0], span), g[1] + " " + ctext[c]]);
-    } else grid.set(key, [span, ctext[c]]);
+      grid.set(key, [Math.max(g[0], span), g[1] + " " + ctext[c], [...g[2], ...cells[c]]]);
+    } else grid.set(key, [span, ctext[c], cells[c]]);
   }
-  const out = ["<table>"];
+  const out = [];
   for (let r = 0; r < rows.length; r++) {
-    const tag = r === 0 && rows.length > 1 ? "th" : "td";
-    const tds = [];
+    const line = [];
     let c = 0;
     while (c < cols.length) {
-      const key = r * 4096 + c;
-      if (grid.has(key)) {
-        const [span, text] = grid.get(key);
-        tds.push(`<${tag}${span > 1 ? ` colspan="${span}"` : ""}>${esc(text)}</${tag}>`);
-        c += span;
-      } else { tds.push(`<${tag}></${tag}>`); c++; }
+      const [span, text, from] = grid.get(r * 4096 + c) || [1, "", []];
+      line.push([text, span, from]);
+      c += span;
     }
-    out.push("<tr>" + tds.join("") + "</tr>");
+    out.push(line);
   }
-  out.push("</table>");
-  return out.join("\n");
+  return { rows: out };
 }
 
-export function pageBlocks(boxes, texts, order, clsLogits, same, n) {
+/** The grid of one Table block. cells: Map line -> [[box, text], …], for lines that run across columns. */
+function tableGrid(blk, boxes, texts, n, cells, tab) {
+  if (tab) {
+    const m = blk.length, sub = new Float32Array(m * 4);
+    blk.forEach((v, k) => sub.set(boxes.subarray(4 * v, 4 * v + 4), 4 * k));
+    const own = [0, 1, 2].map((k) => {
+      const t = new Float32Array(m * m);
+      blk.forEach((i, a) => blk.forEach((j, b) => (t[a * m + b] = tab[k][i * n + j])));
+      return t;
+    });
+    if (headsPlausible(sub, own, m)) return gridByModel(sub, blk.map((i) => texts[i]), own, m);
+  }
+  const cb = [], ct = [], own = [];
+  blk.forEach((i, k) => {
+    for (const [bx, tx] of cells?.get(i) || [[boxes.subarray(4 * i, 4 * i + 4), texts[i]]]) { cb.push(...bx); ct.push(tx); own.push(k); }
+  });
+  return gridByPlace(Float32Array.from(cb), ct, own);
+}
+
+function gridHtml({ rows, title }) {
+  const line = (r, ri) => {
+    const tag = ri === 0 && rows.length > 1 ? "th" : "td";
+    return "<tr>" + r.map(([t, span]) => `<${tag}${span > 1 ? ` colspan="${span}"` : ""}>${esc(t)}</${tag}>`).join("") + "</tr>";
+  };
+  return (title ? title + "\n\n" : "") + ["<table>", ...rows.map(line), "</table>"].join("\n");
+}
+
+export function pageBlocks(boxes, texts, order, clsLogits, same, n, { cells = null, tab = null } = {}) {
   const C = clsLogits.length / n;
   return splitBlocks(order, same, n).map((blk) => {
     const sum = new Float64Array(C);
@@ -492,6 +514,7 @@ export function pageBlocks(boxes, texts, order, clsLogits, same, n) {
       label: BLOCK_CLASSES[am],
       bbox: [x0, y0, x1, y1].map((v) => Math.round(v * 10) / 10),
       text: blk.map((i) => texts[i]).join("\n"),
+      ...(am === TABLE && blk.length > 1 ? { table: tableGrid(blk, boxes, texts, n, cells, tab) } : {}),
     };
   });
 }
@@ -515,26 +538,7 @@ export function pageMarkdown(boxes, texts, order, clsLogits, same, n, opts = {})
     if (cls === SECTION) {
       parts.push("## " + joinLines(tb));
     } else if (cls === TABLE && blk.length > 1) {
-      const sub = new Float32Array(blk.length * 4);
-      blk.forEach((v, k) => sub.set(boxes.subarray(4 * v, 4 * v + 4), 4 * k));
-      const subTab = tab
-        ? [0, 1, 2].map((k) => {
-            const m = new Float32Array(blk.length * blk.length);
-            blk.forEach((i2, a) => blk.forEach((j2, b) => (m[a * blk.length + b] = tab[k][i2 * n + j2])));
-            return m;
-          })
-        : null;
-      if (subTab && headsPlausible(sub, subTab, blk.length)) {
-        parts.push(tableHtmlHeads(sub, tb, subTab, blk.length));
-      } else {
-        const cb = [], ct = [];
-        for (const i of blk) {
-          const cs = cells && cells.get(i);
-          if (cs) for (const [bx, tx] of cs) { cb.push(...bx); ct.push(tx); }
-          else { cb.push(...boxes.subarray(4 * i, 4 * i + 4)); ct.push(texts[i]); }
-        }
-        parts.push(tableHtml(Float32Array.from(cb), ct));
-      }
+      parts.push(gridHtml(tableGrid(blk, boxes, texts, n, cells, tab)));
     } else if (cls === LIST) {
       const items = [];
       for (const t of tb) {

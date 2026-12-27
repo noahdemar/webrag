@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-version="6506a854c6d6">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -27,10 +27,11 @@
     <div class="search-sticky">
       <div class="searchbar">
         <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input id="q" type="text" spellcheck="false" autocomplete="off"
+        <input id="q" type="text" spellcheck="false" autocomplete="off" aria-label="Search your documents"
                placeholder="Words or regex">
-        <label class="toggle" id="ci-wrap" title="Case-insensitive">
-          <input type="checkbox" id="opt-ci"><span>Aa</span>
+        <button id="q-clear" class="icon-btn hidden" aria-label="Clear search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        <label class="toggle" id="ci-wrap" title="Ignore capitals">
+          <input type="checkbox" id="opt-ci" aria-label="Ignore capitals"><span>Aa</span>
         </label>
         <kbd class="hint" aria-hidden="true">/</kbd>
       </div>
@@ -91,15 +92,15 @@
       </div>
       <div class="lib-actions">
         <button id="btn-parquet" class="btn">Export Parquet</button>
-        <button id="btn-export" class="btn">Export dump (.jsonl)</button>
-        <button id="btn-import" class="btn">Import dump</button>
-        <button id="btn-clear" class="btn danger">Clear all</button>
+        <button id="btn-export" class="btn">Back up</button>
+        <button id="btn-import" class="btn">Restore</button>
+        <button id="btn-clear" class="btn danger">Delete all</button>
         <input type="file" id="import-file" accept=".jsonl,.json,.ndjson" hidden>
       </div>
     </div>
     <div class="card table-card">
       <table id="lib-table">
-        <thead><tr><th>File</th><th class="num">Pages</th><th class="num">Lines</th><th>Mode</th><th>Added</th><th>Status</th><th></th></tr></thead>
+        <thead><tr><th>File</th><th class="num">Pages</th><th class="num">Lines</th><th>Source</th><th>Added</th><th>Status</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
       <div id="lib-empty" class="empty">No documents yet</div>
@@ -109,6 +110,7 @@
 
 <input type="file" id="file-input" accept=".pdf,image/*" multiple hidden>
 <input type="file" id="folder-input" webkitdirectory multiple hidden>
+<div id="notice" role="status"></div>
 <div id="viewer" class="hidden" role="dialog" aria-modal="true" aria-labelledby="v-title">
   <div class="v-panel">
     <div class="v-bar">
@@ -134,6 +136,19 @@
   </div>
 </div>
 
-<script type="module" src="src/main.js"></script>
+<script type="module">
+  // Browsers may keep files for ten minutes. After an update, fetch them all afresh so old and new
+  // never mix (tools/stamp.py writes the ids).
+  const mine = document.documentElement.dataset.version, KEY = "ls-version";
+  const saved = (s, v) => { try { return v === undefined ? s.getItem(KEY) : s.setItem(KEY, v); } catch { return null; } };
+  const live = await fetch("version.json", { cache: "no-store" }).then((r) => r.json()).catch(() => null);
+  if (live && (saved(localStorage) !== live.id || mine !== live.id)) {
+    const stale = mine !== live.id && saved(sessionStorage) !== live.id;      // this page itself is old: reload it, once
+    await Promise.all([...live.files, ...(stale ? [location.href] : [])].map((f) => fetch(f, { cache: "reload" }))).then(() => saved(localStorage, live.id), () => {});
+    if (stale) { saved(sessionStorage, live.id); location.reload(); await new Promise(() => {}); }
+    document.querySelector("link[rel=stylesheet]").href = `styles.css?${live.id}`;
+  }
+  import("./src/main.js");
+</script>
 </body>
 </html>

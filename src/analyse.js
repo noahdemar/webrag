@@ -6,14 +6,15 @@ import { findDense } from "./dense.js";
 import { outline } from "./depend.js";
 
 /** Drop blank lines (keeping block line counts right) so line numbers here match
- *  the ones the store uses. blocks: [{label, n}] */
+ *  the ones the store uses. blocks: [{label, n, table?}] */
 export function compact(lines, blocks) {
   const outL = [], outB = [];
   let li = 0;
   for (const b of blocks?.length ? blocks : [{ label: "Text", n: lines.length }]) {
-    let n = 0;
-    for (let k = 0; k < b.n && li < lines.length; k++, li++) if (lines[li].text?.trim()) { outL.push(lines[li]); n++; }
-    if (n) outB.push({ label: b.label, n });
+    let n = 0; const at = [];
+    for (let k = 0; k < b.n && li < lines.length; k++, li++) if (lines[li].text?.trim()) { outL.push(lines[li]); at[k] = n++; }
+    const table = b.table && (n === b.n ? b.table : { ...b.table, rows: b.table.rows.map((r) => r.map(([t, span, ls]) => [t, span, ls.map((k) => at[k]).filter((k) => k !== undefined)])) });
+    if (n) outB.push({ label: b.label, n, ...(table ? { table } : {}) });
   }
   for (; li < lines.length; li++) if (lines[li].text?.trim()) { outL.push(lines[li]); outB.push({ label: "Text", n: 1 }); }
   return { lines: outL, blocks: outB };

@@ -13,6 +13,7 @@ import {
 
 const ADAPTIVE_MIN_H = 9.0, ADAPTIVE_TARGET_H = 12.0, ADAPTIVE_MAX_SIDE = 2048;
 const ORIENT_SIDE = 768, ORIENT_MIN = 0.95;
+const TEXT_CELL_GAP = 0.5;      // between PDF text runs; the others are between character centres
 const SPLIT_GAP = 3.0, CELL_GAP = 1.8, GUTTER_GAP = 1.6, GUTTER_EDGES = 3;
 const MIN_CONF = 0.5;
 const LINE_HEIGHT = 32, PAD_Y = 0.2, PAD_X = 0.3, WIDTH_MULTIPLE = 8;
@@ -231,6 +232,12 @@ export function orientInput(gray, w, h, side = ORIENT_SIDE) {
 }
 
 // ---------------------------------------------------------------------------
+/** Which lines the layout model calls Table. */
+function tableLines(cls, n) {
+  const C = cls.length / n, T = BLOCK_CLASSES.indexOf("Table");
+  return Array.from({ length: n }, (_, i) => { for (let c = 0; c < C; c++) if (cls[i * C + c] > cls[i * C + T]) return false; return true; });
+}
+
 // The pipeline: orient -> deskew -> det -> rec -> split -> order -> markdown
 // ---------------------------------------------------------------------------
 export class OcrEngine {
@@ -554,13 +561,7 @@ export class OcrEngine {
 
     // table cells: split table lines at CELL_GAP then re-order (pipeline.assemble)
     if (cls && tab) {
-      const C = cls.length / n;
-      const isTable = [];
-      for (let i = 0; i < n; i++) {
-        let am = 0;
-        for (let c = 1; c < C; c++) if (cls[i * C + c] > cls[i * C + am]) am = c;
-        isTable.push(am === BLOCK_CLASSES.indexOf("Table"));
-      }
+      const isTable = tableLines(cls, n);
       if (isTable.some(Boolean)) {
         const nb2 = [], nrec2 = [];
         for (let i = 0; i < n; i++) {
@@ -603,12 +604,12 @@ export class OcrEngine {
     }));
     let markdown = null, blocks = [];
     if (cls && same) {
-      blocks = pageBlocks(boxes4, texts, order, cls, same, n);
       const cells = new Map();
       for (let i = 0; i < n; i++) {
         const parts = this.splitLine(boxes4.subarray(4 * i, 4 * i + 4), nrec[i].toks, CELL_GAP);
         cells.set(i, parts.map(([bx, tx]) => [bx, tx]));
       }
+      blocks = pageBlocks(boxes4, texts, order, cls, same, n, { cells, tab });
       markdown = pageMarkdown(boxes4, texts, order, cls, same, n, { cells, tab });
     } else if (n < 2) {
       markdown = texts.join("\n");
@@ -617,10 +618,19 @@ export class OcrEngine {
   }
 
   /** Order+layout for externally-supplied lines (text-layer path). */
-  async orderAndLayout(boxes4, texts, w, h, { contentOrder = false, contentIdx = null } = {}) {
+  async orderAndLayout(boxes4, texts, w, h, { contentOrder = false, contentIdx = null, cells = null, gap = TEXT_CELL_GAP } = {}) {
     const t = {};
-    const n = boxes4.length / 4;
+    let n = boxes4.length / 4;
     let { order, cls, same, tab, logits } = await this.readingOrder(boxes4, texts, w, h);
+    // as for scans: cut table lines into cells, then look at the page again
+    if (cls && tab && cells) {
+      const isTable = tableLines(cls, n), parts = texts.map((text, i) => (isTable[i] ? cells(i, gap) : [{ box: boxes4.subarray(4 * i, 4 * i + 4), text, contentIdx: contentIdx?.[i] }])).flat();
+      if (parts.length > n) {
+        n = parts.length; boxes4 = Float32Array.from(parts.flatMap((p) => [...p.box]));
+        texts = parts.map((p) => p.text); contentIdx &&= parts.map((p) => p.contentIdx);
+        ({ order, cls, same, tab, logits } = await this.readingOrder(boxes4, texts, w, h));
+      }
+    }
     let note = "order=model";
     if (contentOrder && n > 1 && contentIdx) {
       const pdf = [...Array(n).keys()].sort((a, b) => contentIdx[a] - contentIdx[b]);
@@ -637,7 +647,7 @@ export class OcrEngine {
     }));
     let markdown = null, blocks = [];
     if (cls && same) {
-      blocks = pageBlocks(boxes4, texts, order, cls, same, n);
+      blocks = pageBlocks(boxes4, texts, order, cls, same, n, { tab });
       markdown = pageMarkdown(boxes4, texts, order, cls, same, n, { tab });
     } else {
       markdown = lines.map((l) => l.text).join("\n");
